@@ -1,0 +1,205 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<ContentPage xmlns="http://schemas.microsoft.com/dotnet/2021/maui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2009/xaml"
+             x:Class="RendiGastos.Vistas.MenuLateral.Cuenta.CambiarContrasena"
+             Title="Cambiar contraseña"
+             BackgroundColor="#F4F7FB">
+
+    <ScrollView VerticalScrollBarVisibility="Never">
+        <VerticalStackLayout Padding="18,16,18,28" Spacing="16">
+
+            <!-- Cabecera Corporativa -->
+            <Border StrokeThickness="0"
+                    StrokeShape="RoundRectangle 22"
+                    Padding="20,18">
+                <Border.Background>
+                    <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                        <GradientStop Color="#1A5276" Offset="0.0" />
+                        <GradientStop Color="#1995C9" Offset="1.0" />
+                    </LinearGradientBrush>
+                </Border.Background>
+                <Border.Shadow>
+                    <Shadow Brush="#1995C9" Opacity="0.24" Offset="0,6" Radius="14" />
+                </Border.Shadow>
+
+                <Grid ColumnDefinitions="Auto,*" ColumnSpacing="14">
+                    <Border Grid.Column="0"
+                            BackgroundColor="#28FFFFFF"
+                            StrokeThickness="0"
+                            StrokeShape="RoundRectangle 14"
+                            WidthRequest="46"
+                            HeightRequest="46"
+                            VerticalOptions="Center">
+                        <Label Text="🔒"
+                               FontSize="20"
+                               HorizontalOptions="Center"
+                               VerticalOptions="Center" />
+                    </Border>
+
+                    <VerticalStackLayout Grid.Column="1" VerticalOptions="Center" Spacing="2">
+                        <Label Text="Seguridad de cuenta"
+                               FontSize="20"
+                               FontAttributes="Bold"
+                               TextColor="#FFFFFF" />
+                        <Label Text="Actualiza tu clave de acceso corporativo"
+                               FontSize="12"
+                               TextColor="#D1EAFA" />
+                    </VerticalStackLayout>
+                </Grid>
+            </Border>
+
+            <!-- Tarjeta de Formulario -->
+            <Border BackgroundColor="#FFFFFF"
+                    Stroke="#E2E8F0"
+                    StrokeThickness="1"
+                    StrokeShape="RoundRectangle 20"
+                    Padding="18,20">
+                <Border.Shadow>
+                    <Shadow Brush="#1A5276" Opacity="0.05" Offset="0,4" Radius="10" />
+                </Border.Shadow>
+
+                <VerticalStackLayout Spacing="8">
+
+                    <!-- Contraseña Actual -->
+                    <Label Text="CONTRASEÑA ACTUAL"
+                           FontSize="10.5"
+                           FontAttributes="Bold"
+                           CharacterSpacing="1.0"
+                           TextColor="#64748B"
+                           Margin="4,2,0,0" />
+                    <Border BackgroundColor="#F8FAFC"
+                            Stroke="#D7E7EE"
+                            StrokeThickness="1.2"
+                            StrokeShape="RoundRectangle 14"
+                            Padding="14,0,8,0">
+                        <Grid ColumnDefinitions="*,Auto" VerticalOptions="Center">
+                            <Entry x:Name="TxtActual"
+                                   Grid.Column="0"
+                                   Placeholder="Ingresa tu contraseña actual"
+                                   IsPassword="True"
+                                   IsTextPredictionEnabled="False"
+                                   FontSize="14.5"
+                                   HeightRequest="48"
+                                   BackgroundColor="Transparent"
+                                   TextColor="#173847"
+                                   PlaceholderColor="#9CB1BC" />
+                            <Button x:Name="BtnToggleActual"
+                                    Grid.Column="1"
+                                    Text="Mostrar"
+                                    Clicked="OnToggleActualClicked"
+                                    FontSize="12"
+                                    FontAttributes="Bold"
+                                    BackgroundColor="Transparent"
+                                    TextColor="#1995C9"
+                                    Padding="8,0"
+                                    HeightRequest="44" />
+                        </Grid>
+                    </Border>
+
+                    <!-- Nueva Contraseña -->
+                    <Label Text="NUEVA CONTRASEÑA"
+                           FontSize="10.5"
+                           FontAttributes="Bold"
+                           CharacterSpacing="1.0"
+                           TextColor="#64748B"
+                           Margin="4,8,0,0" />
+                    <Border BackgroundColor="#F8FAFC"
+                            Stroke="#D7E7EE"
+                            StrokeThickness="1.2"
+                            StrokeShape="RoundRectangle 14"
+                            Padding="14,0,8,0">
+                        <Grid ColumnDefinitions="*,Auto" VerticalOptions="Center">
+                            <Entry x:Name="TxtNueva"
+                                   Grid.Column="0"
+                                   Placeholder="Mínimo 6 caracteres"
+                                   IsPassword="True"
+                                   IsTextPredictionEnabled="False"
+                                   FontSize="14.5"
+                                   HeightRequest="48"
+                                   BackgroundColor="Transparent"
+                                   TextColor="#173847"
+                                   PlaceholderColor="#9CB1BC" />
+                            <Button x:Name="BtnToggleNueva"
+                                    Grid.Column="1"
+                                    Text="Mostrar"
+                                    Clicked="OnToggleNuevaClicked"
+                                    FontSize="12"
+                                    FontAttributes="Bold"
+                                    BackgroundColor="Transparent"
+                                    TextColor="#1995C9"
+                                    Padding="8,0"
+                                    HeightRequest="44" />
+                        </Grid>
+                    </Border>
+
+                    <!-- Confirmar Nueva Contraseña -->
+                    <Label Text="CONFIRMAR NUEVA CONTRASEÑA"
+                           FontSize="10.5"
+                           FontAttributes="Bold"
+                           CharacterSpacing="1.0"
+                           TextColor="#64748B"
+                           Margin="4,8,0,0" />
+                    <Border BackgroundColor="#F8FAFC"
+                            Stroke="#D7E7EE"
+                            StrokeThickness="1.2"
+                            StrokeShape="RoundRectangle 14"
+                            Padding="14,0,8,0">
+                        <Grid ColumnDefinitions="*,Auto" VerticalOptions="Center">
+                            <Entry x:Name="TxtConfirmar"
+                                   Grid.Column="0"
+                                   Placeholder="Repite la nueva contraseña"
+                                   IsPassword="True"
+                                   IsTextPredictionEnabled="False"
+                                   FontSize="14.5"
+                                   HeightRequest="48"
+                                   BackgroundColor="Transparent"
+                                   TextColor="#173847"
+                                   PlaceholderColor="#9CB1BC" />
+                            <Button x:Name="BtnToggleConfirmar"
+                                    Grid.Column="1"
+                                    Text="Mostrar"
+                                    Clicked="OnToggleConfirmarClicked"
+                                    FontSize="12"
+                                    FontAttributes="Bold"
+                                    BackgroundColor="Transparent"
+                                    TextColor="#1995C9"
+                                    Padding="8,0"
+                                    HeightRequest="44" />
+                        </Grid>
+                    </Border>
+
+                </VerticalStackLayout>
+            </Border>
+
+            <!-- Botón Actualizar -->
+            <Button x:Name="BtnGuardar"
+                    Text="Actualizar contraseña"
+                    Clicked="OnGuardarClicked"
+                    BackgroundColor="#1995C9"
+                    TextColor="#FFFFFF"
+                    FontAttributes="Bold"
+                    HeightRequest="50"
+                    CornerRadius="16"
+                    FontSize="15"
+                    Margin="0,6,0,0">
+                <Button.Shadow>
+                    <Shadow Brush="#1995C9" Opacity="0.28" Offset="0,4" Radius="10" />
+                </Button.Shadow>
+            </Button>
+
+            <!-- Botón Volver -->
+            <Button x:Name="BtnVolver"
+                    Text="Cancelar y volver"
+                    Clicked="OnVolverClicked"
+                    BackgroundColor="#FFFFFF"
+                    TextColor="#1A5276"
+                    BorderColor="#CBD5E1"
+                    BorderWidth="1.2"
+                    FontAttributes="Bold"
+                    HeightRequest="48"
+                    CornerRadius="16"
+                    FontSize="14" />
+
+        </VerticalStackLayout>
+    </ScrollView>
+</ContentPage>

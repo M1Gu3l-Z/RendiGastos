@@ -1,0 +1,262 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<ContentPage xmlns="http://schemas.microsoft.com/dotnet/2021/maui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2009/xaml"
+             x:Class="RendiGastos.Vistas.Gastos.CrearGasto"
+             Title="Nuevo Gasto"
+             Shell.NavBarIsVisible="False"
+             SafeAreaEdges="All">
+
+    <ContentPage.Background>
+        <RadialGradientBrush Center="0.5,0.35" Radius="0.85">
+            <GradientStop Color="#FFFFFF" Offset="0.0" />
+            <GradientStop Color="#EAF5FB" Offset="0.5" />
+            <GradientStop Color="#D2ECF7" Offset="1.0" />
+        </RadialGradientBrush>
+    </ContentPage.Background>
+
+    <ContentPage.Resources>
+        <ResourceDictionary>
+            <Style x:Key="CampoBorde" TargetType="Border">
+                <Setter Property="BackgroundColor" Value="#F5FAFD" />
+                <Setter Property="Stroke" Value="Transparent" />
+                <Setter Property="StrokeThickness" Value="0" />
+                <Setter Property="StrokeShape" Value="RoundRectangle 14" />
+                <Setter Property="Padding" Value="14,0" />
+                <Setter Property="Margin" Value="0,0,0,12" />
+            </Style>
+            <Style x:Key="CampoEntry" TargetType="Entry">
+                <Setter Property="HeightRequest" Value="46" />
+                <Setter Property="FontSize" Value="14" />
+                <Setter Property="TextColor" Value="#1E3A47" />
+                <Setter Property="PlaceholderColor" Value="#9CB1BC" />
+                <Setter Property="VerticalOptions" Value="Center" />
+                <Setter Property="BackgroundColor" Value="Transparent" />
+            </Style>
+        </ResourceDictionary>
+    </ContentPage.Resources>
+
+    <Grid RowDefinitions="Auto, *">
+        <!-- Ondas inferiores -->
+        <Path Grid.RowSpan="2"
+              Fill="#20B9DEEF"
+              Aspect="Fill"
+              HeightRequest="100"
+              VerticalOptions="End"
+              InputTransparent="True"
+              Data="M0,96L60,112C120,128,240,160,360,154.7C480,149,600,107,720,106.7C840,107,960,149,1080,154.7C1200,160,1320,128,1380,112L1440,96L1440,240L1380,240C1320,240,1200,240,1080,240C960,240,840,240,720,240C600,240,480,240,360,240C240,240,120,240,60,240L0,240Z" />
+
+        <!-- Cabecera -->
+        <Grid Grid.Row="0"
+              ColumnDefinitions="Auto, *, Auto"
+              ColumnSpacing="12"
+              Padding="20,14,20,12">
+
+            <Button Grid.Column="0"
+                    Text="←"
+                    Clicked="OnVolverClicked"
+                    BackgroundColor="#FFFFFF"
+                    TextColor="#173847"
+                    BorderWidth="0"
+                    FontSize="18"
+                    FontAttributes="Bold"
+                    WidthRequest="42"
+                    HeightRequest="42"
+                    CornerRadius="12"
+                    Padding="0"
+                    VerticalOptions="Center" />
+
+            <VerticalStackLayout Grid.Column="1" VerticalOptions="Center" Spacing="1">
+                <Label Text="NUEVO GASTO"
+                       FontSize="15"
+                       FontAttributes="Bold"
+                       TextColor="#173847"
+                       CharacterSpacing="0.8" />
+                <Label Text="INTAI S.A.C." FontSize="11" TextColor="#6B8290" />
+            </VerticalStackLayout>
+
+            <Button Grid.Column="2"
+                    Text="⚡ Scanit"
+                    Clicked="OnIrAScanitClicked"
+                    BackgroundColor="#1995C9"
+                    TextColor="#FFFFFF"
+                    BorderWidth="0"
+                    FontAttributes="Bold"
+                    FontSize="12"
+                    HeightRequest="36"
+                    CornerRadius="12"
+                    Padding="14,0"
+                    VerticalOptions="Center" />
+        </Grid>
+
+        <!-- Formulario -->
+        <ScrollView Grid.Row="1" VerticalScrollBarVisibility="Never">
+            <Border HorizontalOptions="Fill"
+                    VerticalOptions="Start"
+                    MaximumWidthRequest="500"
+                    Margin="20,8,20,24"
+                    Padding="20,22,20,22"
+                    BackgroundColor="#FFFFFF"
+                    Stroke="#E3EFF5"
+                    StrokeThickness="1"
+                    StrokeShape="RoundRectangle 24">
+
+                <VerticalStackLayout Spacing="0">
+                    <Label Text="Registrar Gasto"
+                           FontSize="22"
+                           FontAttributes="Bold"
+                           TextColor="#123342"
+                           HorizontalOptions="Center" />
+
+                    <Label Text="Ingresa o verifica los datos del comprobante"
+                           FontSize="13"
+                           TextColor="#6B8290"
+                           HorizontalOptions="Center"
+                           Margin="0,4,0,16" />
+
+                    <!-- Banner de pre-llenado Scanit -->
+                    <Border x:Name="BannerScanit"
+                            IsVisible="False"
+                            BackgroundColor="#E8F8F0"
+                            Stroke="Transparent"
+                            StrokeThickness="0"
+                            StrokeShape="RoundRectangle 12"
+                            Padding="12,8"
+                            Margin="0,0,0,12">
+                        <Label Text="⚡ Datos autocompletados con Scanit 2.0 OCR"
+                               TextColor="#1E8E53"
+                               FontSize="12"
+                               FontAttributes="Bold"
+                               HorizontalTextAlignment="Center" />
+                    </Border>
+
+                    <!-- Mensaje de error -->
+                    <Border x:Name="ErrorBorder"
+                            IsVisible="False"
+                            BackgroundColor="#FEE2E2"
+                            Stroke="Transparent"
+                            StrokeThickness="0"
+                            StrokeShape="RoundRectangle 12"
+                            Padding="12,8"
+                            Margin="0,0,0,12">
+                        <Label x:Name="LblError"
+                               TextColor="#991B1B"
+                               FontSize="12"
+                               HorizontalTextAlignment="Center" />
+                    </Border>
+
+                    <!-- Descripción -->
+                    <Label Text="Descripción / Proveedor *" FontSize="12" FontAttributes="Bold" TextColor="#4B6573" Margin="4,0,0,5" />
+                    <Border Style="{StaticResource CampoBorde}">
+                        <Entry x:Name="TxtDescripcion"
+                               Style="{StaticResource CampoEntry}"
+                               Placeholder="Ej. Almuerzo corporativo / Ferretería"
+                               ReturnType="Next" />
+                    </Border>
+
+                    <!-- Monto y Fecha -->
+                    <Grid ColumnDefinitions="*, *" ColumnSpacing="10">
+                        <VerticalStackLayout Grid.Column="0">
+                            <Label x:Name="LblMontoMoneda" Text="Importe Total (S/) *" FontSize="12" FontAttributes="Bold" TextColor="#4B6573" Margin="4,0,0,5" />
+                            <Border Style="{StaticResource CampoBorde}">
+                                <Entry x:Name="TxtMonto"
+                                       Style="{StaticResource CampoEntry}"
+                                       Placeholder="0.00"
+                                       Keyboard="Numeric"
+                                       ReturnType="Next" />
+                            </Border>
+                        </VerticalStackLayout>
+
+                        <VerticalStackLayout Grid.Column="1">
+                            <Label Text="Fecha de emisión *" FontSize="12" FontAttributes="Bold" TextColor="#4B6573" Margin="4,0,0,5" />
+                            <Border Style="{StaticResource CampoBorde}">
+                                <DatePicker x:Name="DpFecha"
+                                            FontSize="14"
+                                            HeightRequest="46"
+                                            VerticalOptions="Center"
+                                            TextColor="#1E3A47"
+                                            BackgroundColor="Transparent" />
+                            </Border>
+                        </VerticalStackLayout>
+                    </Grid>
+
+                    <!-- Categoría -->
+                    <Label Text="Categoría *" FontSize="12" FontAttributes="Bold" TextColor="#4B6573" Margin="4,0,0,5" />
+                    <Border Style="{StaticResource CampoBorde}">
+                        <Picker x:Name="PkCategoria"
+                                Title="Seleccionar categoría"
+                                FontSize="14"
+                                HeightRequest="46"
+                                VerticalOptions="Center"
+                                TextColor="#1E3A47"
+                                BackgroundColor="Transparent" />
+                    </Border>
+
+                    <!-- Tipo de comprobante y Estado -->
+                    <Grid ColumnDefinitions="*, *" ColumnSpacing="10">
+                        <VerticalStackLayout Grid.Column="0">
+                            <Label Text="Tipo Comprobante" FontSize="12" FontAttributes="Bold" TextColor="#4B6573" Margin="4,0,0,5" />
+                            <Border Style="{StaticResource CampoBorde}">
+                                <Picker x:Name="PkTipoComprobante"
+                                        Title="Tipo"
+                                        FontSize="13.5"
+                                        HeightRequest="46"
+                                        VerticalOptions="Center"
+                                        TextColor="#1E3A47"
+                                        BackgroundColor="Transparent" />
+                            </Border>
+                        </VerticalStackLayout>
+
+                        <VerticalStackLayout Grid.Column="1">
+                            <Label Text="Estado" FontSize="12" FontAttributes="Bold" TextColor="#4B6573" Margin="4,0,0,5" />
+                            <Border Style="{StaticResource CampoBorde}">
+                                <Picker x:Name="PkEstado"
+                                        Title="Estado"
+                                        FontSize="13.5"
+                                        HeightRequest="46"
+                                        VerticalOptions="Center"
+                                        TextColor="#1E3A47"
+                                        BackgroundColor="Transparent" />
+                            </Border>
+                        </VerticalStackLayout>
+                    </Grid>
+
+                    <!-- RUC Emisor y Serie-Número (opcionales / llenados por Scanit) -->
+                    <Grid ColumnDefinitions="*, *" ColumnSpacing="10">
+                        <VerticalStackLayout Grid.Column="0">
+                            <Label Text="RUC Emisor (opcional)" FontSize="12" TextColor="#6B8290" Margin="4,0,0,5" />
+                            <Border Style="{StaticResource CampoBorde}">
+                                <Entry x:Name="TxtRuc"
+                                       Style="{StaticResource CampoEntry}"
+                                       Placeholder="20100070970"
+                                       MaxLength="11"
+                                       Keyboard="Numeric" />
+                            </Border>
+                        </VerticalStackLayout>
+
+                        <VerticalStackLayout Grid.Column="1">
+                            <Label Text="Serie - Número" FontSize="12" TextColor="#6B8290" Margin="4,0,0,5" />
+                            <Border Style="{StaticResource CampoBorde}">
+                                <Entry x:Name="TxtSerieNumero"
+                                       Style="{StaticResource CampoEntry}"
+                                       Placeholder="F001-000123" />
+                            </Border>
+                        </VerticalStackLayout>
+                    </Grid>
+
+                    <!-- Botón Guardar -->
+                    <Button Text="Guardar Gasto"
+                            Clicked="OnGuardarClicked"
+                            BackgroundColor="#1995C9"
+                            TextColor="#FFFFFF"
+                            BorderWidth="0"
+                            FontAttributes="Bold"
+                            FontSize="15"
+                            HeightRequest="48"
+                            CornerRadius="14"
+                            Margin="0,10,0,0" />
+                </VerticalStackLayout>
+            </Border>
+        </ScrollView>
+    </Grid>
+
+</ContentPage>

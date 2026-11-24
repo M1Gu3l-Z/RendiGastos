@@ -1,0 +1,206 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<ContentPage xmlns="http://schemas.microsoft.com/dotnet/2021/maui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2009/xaml"
+             x:Class="RendiGastos.Vistas.Rendiciones.CrearRendicion"
+             Title="Crear Rendición"
+             Shell.NavBarIsVisible="False"
+             SafeAreaEdges="All">
+
+    <ContentPage.Background>
+        <RadialGradientBrush Center="0.5,0.35" Radius="0.85">
+            <GradientStop Color="#FFFFFF" Offset="0.0" />
+            <GradientStop Color="#EAF5FB" Offset="0.5" />
+            <GradientStop Color="#D2ECF7" Offset="1.0" />
+        </RadialGradientBrush>
+    </ContentPage.Background>
+
+    <ContentPage.Resources>
+        <Style x:Key="CampoBorde" TargetType="Border">
+            <Setter Property="BackgroundColor" Value="#F5FAFD" />
+            <Setter Property="Stroke" Value="Transparent" />
+            <Setter Property="StrokeThickness" Value="0" />
+            <Setter Property="StrokeShape" Value="RoundRectangle 14" />
+            <Setter Property="HeightRequest" Value="46" />
+            <Setter Property="Padding" Value="14,0" />
+            <Setter Property="Margin" Value="0,0,0,12" />
+        </Style>
+        <Style x:Key="CampoEntry" TargetType="Entry">
+            <Setter Property="HeightRequest" Value="44" />
+            <Setter Property="FontSize" Value="14" />
+            <Setter Property="TextColor" Value="#1E3A47" />
+            <Setter Property="PlaceholderColor" Value="#9CB1BC" />
+            <Setter Property="BackgroundColor" Value="Transparent" />
+            <Setter Property="VerticalOptions" Value="Center" />
+        </Style>
+    </ContentPage.Resources>
+
+    <Grid>
+        <!-- Ondas inferiores fijas -->
+        <Path Fill="#20B9DEEF"
+              Aspect="Fill"
+              HeightRequest="100"
+              VerticalOptions="End"
+              InputTransparent="True"
+              Data="M0,96L60,112C120,128,240,160,360,154.7C480,149,600,107,720,106.7C840,107,960,149,1080,154.7C1200,160,1320,128,1380,112L1440,96L1440,240L1380,240C1320,240,1200,240,1080,240C960,240,840,240,720,240C600,240,480,240,360,240C240,240,120,240,60,240L0,240Z" />
+
+        <Grid RowDefinitions="Auto, *">
+
+            <!-- Cabecera de Retorno -->
+            <Grid Grid.Row="0"
+                  ColumnDefinitions="Auto, *"
+                  ColumnSpacing="12"
+                  Padding="20,14,20,12">
+
+                <Button Grid.Column="0"
+                        Text="←"
+                        Clicked="OnVolverClicked"
+                        BackgroundColor="#FFFFFF"
+                        TextColor="#173847"
+                        BorderColor="#D7E7EE"
+                        BorderWidth="1"
+                        FontSize="18"
+                        FontAttributes="Bold"
+                        WidthRequest="42"
+                        HeightRequest="42"
+                        CornerRadius="12"
+                        Padding="0" />
+
+                <VerticalStackLayout Grid.Column="1" VerticalOptions="Center" Spacing="1">
+                    <Label Text="NUEVA RENDICIÓN"
+                           FontSize="15"
+                           FontAttributes="Bold"
+                           TextColor="#173847"
+                           CharacterSpacing="0.8" />
+                    <Label Text="INTAI S.A.C." FontSize="11" TextColor="#6B8290" />
+                </VerticalStackLayout>
+            </Grid>
+
+            <!-- Formulario con ScrollView -->
+            <ScrollView Grid.Row="1" VerticalScrollBarVisibility="Never">
+                <Border HorizontalOptions="Fill"
+                        VerticalOptions="Start"
+                        MaximumWidthRequest="500"
+                        Margin="20,8,20,24"
+                        Padding="20,20,20,22"
+                        BackgroundColor="#FFFFFF"
+                        Stroke="Transparent"
+                        StrokeThickness="0"
+                        StrokeShape="RoundRectangle 22">
+
+                    <VerticalStackLayout Spacing="0">
+                        <Label Text="Crear Informe de Rendición"
+                               FontSize="20"
+                               FontAttributes="Bold"
+                               TextColor="#123342"
+                               HorizontalOptions="Center" />
+
+                        <Label Text="Agrupa tus gastos pendientes por proyecto o comisión"
+                               FontSize="12.5"
+                               TextColor="#6B8290"
+                               HorizontalOptions="Center"
+                               Margin="0,4,0,16" />
+
+                        <!-- Mensaje de error -->
+                        <Border x:Name="ErrorBorder"
+                                IsVisible="False"
+                                BackgroundColor="#FEE2E2"
+                                Stroke="Transparent"
+                                StrokeThickness="0"
+                                StrokeShape="RoundRectangle 12"
+                                Padding="12,8"
+                                Margin="0,0,0,12">
+                            <Label x:Name="LblError"
+                                   TextColor="#991B1B"
+                                   FontSize="12"
+                                   HorizontalTextAlignment="Center" />
+                        </Border>
+
+                        <!-- Título -->
+                        <Label Text="Título de la rendición *" FontSize="12" FontAttributes="Bold" TextColor="#4B6573" Margin="2,0,0,5" />
+                        <Border Style="{StaticResource CampoBorde}">
+                            <Entry x:Name="TxtTitulo"
+                                   Style="{StaticResource CampoEntry}"
+                                   Placeholder="Ej. Supervisión Planta Piura - Noviembre"
+                                   ReturnType="Next" />
+                        </Border>
+
+                        <!-- Descripción -->
+                        <Label Text="Descripción o centro de costo" FontSize="12" FontAttributes="Bold" TextColor="#4B6573" Margin="2,0,0,5" />
+                        <Border BackgroundColor="#F5FAFD"
+                                Stroke="#D7E7EE"
+                                StrokeThickness="1"
+                                StrokeShape="RoundRectangle 14"
+                                Padding="14,6"
+                                Margin="0,0,0,14">
+                            <Editor x:Name="TxtDescripcion"
+                                    HeightRequest="76"
+                                    FontSize="13.5"
+                                    TextColor="#1E3A47"
+                                    Placeholder="Detalla el motivo de la comisión u orden de servicio..."
+                                    PlaceholderColor="#9CB1BC"
+                                    BackgroundColor="Transparent" />
+                        </Border>
+
+                        <!-- Selección de Gastos Pendientes para Incluir -->
+                        <Grid ColumnDefinitions="*, Auto" Margin="2,0,2,8">
+                            <Label Grid.Column="0"
+                                   Text="Comprobantes a incluir"
+                                   FontSize="13"
+                                   FontAttributes="Bold"
+                                   TextColor="#173847"
+                                   VerticalOptions="Center" />
+                            <Label x:Name="LblResumenSeleccion"
+                                   Grid.Column="1"
+                                   Text="S/ 0.00 (0)"
+                                   FontSize="13"
+                                   FontAttributes="Bold"
+                                   TextColor="#1995C9"
+                                   VerticalOptions="Center" />
+                        </Grid>
+
+                        <Border BackgroundColor="#F5FAFD"
+                                Stroke="Transparent"
+                                StrokeThickness="0"
+                                StrokeShape="RoundRectangle 14"
+                                Padding="12"
+                                Margin="0,0,0,18">
+                            <VerticalStackLayout x:Name="ContenedorGastosSeleccionables" Spacing="8">
+                                <Label Text="Cargando comprobantes disponibles..."
+                                       FontSize="12"
+                                       TextColor="#6B8290"
+                                       HorizontalTextAlignment="Center" />
+                            </VerticalStackLayout>
+                        </Border>
+
+                        <!-- Botones Guardar Borrador / Enviar Rendición -->
+                        <Grid ColumnDefinitions="*, 1.3*" ColumnSpacing="10">
+                            <Button Grid.Column="0"
+                                    Text="Guardar Borrador"
+                                    Clicked="OnGuardarBorradorClicked"
+                                    BackgroundColor="#E0F2FE"
+                                    TextColor="#0369A1"
+                                    BorderColor="Transparent"
+                                    BorderWidth="0"
+                                    FontAttributes="Bold"
+                                    FontSize="13"
+                                    HeightRequest="48"
+                                    CornerRadius="14" />
+
+                            <Button Grid.Column="1"
+                                    Text="Enviar Rendición ⚡"
+                                    Clicked="OnEnviarRendicionClicked"
+                                    BackgroundColor="#1995C9"
+                                    TextColor="#FFFFFF"
+                                    BorderColor="Transparent"
+                                    BorderWidth="0"
+                                    FontAttributes="Bold"
+                                    FontSize="14"
+                                    HeightRequest="48"
+                                    CornerRadius="14" />
+                        </Grid>
+                    </VerticalStackLayout>
+                </Border>
+            </ScrollView>
+        </Grid>
+    </Grid>
+</ContentPage>

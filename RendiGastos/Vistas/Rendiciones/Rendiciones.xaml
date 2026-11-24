@@ -1,0 +1,214 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<ContentPage xmlns="http://schemas.microsoft.com/dotnet/2021/maui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2009/xaml"
+             xmlns:modelos="clr-namespace:RendiGastos.Modelos.Rendiciones"
+             x:Class="RendiGastos.Vistas.Rendiciones.Rendiciones"
+             Title="Mis Rendiciones"
+             Shell.NavBarIsVisible="False"
+             SafeAreaEdges="All">
+
+    <ContentPage.Background>
+        <RadialGradientBrush Center="0.5,0.35" Radius="0.85">
+            <GradientStop Color="#FFFFFF" Offset="0.0" />
+            <GradientStop Color="#EAF5FB" Offset="0.5" />
+            <GradientStop Color="#D2ECF7" Offset="1.0" />
+        </RadialGradientBrush>
+    </ContentPage.Background>
+
+    <Grid>
+        <!-- Ondas de fondo decorativas fijas -->
+        <Path Fill="#20B9DEEF"
+              Aspect="Fill"
+              HeightRequest="100"
+              VerticalOptions="End"
+              InputTransparent="True"
+              Data="M0,96L60,112C120,128,240,160,360,154.7C480,149,600,107,720,106.7C840,107,960,149,1080,154.7C1200,160,1320,128,1380,112L1440,96L1440,240L1380,240C1320,240,1200,240,1080,240C960,240,840,240,720,240C600,240,480,240,360,240C240,240,120,240,60,240L0,240Z" />
+
+        <Grid RowDefinitions="Auto, *">
+
+            <!-- Barra Superior -->
+            <Grid Grid.Row="0"
+                  ColumnDefinitions="Auto, *, Auto"
+                  ColumnSpacing="12"
+                  Padding="20,14,20,12">
+
+                <Border Grid.Column="0"
+                        BackgroundColor="#176B87"
+                        Stroke="Transparent"
+                        StrokeThickness="0"
+                        StrokeShape="RoundRectangle 12"
+                        WidthRequest="42"
+                        HeightRequest="42">
+                    <Label Text="☰"
+                           TextColor="#FFFFFF"
+                           FontSize="22"
+                           FontAttributes="Bold"
+                           HorizontalOptions="Center"
+                           VerticalOptions="Center" />
+                    <Border.GestureRecognizers>
+                        <TapGestureRecognizer Tapped="OnAbrirMenuTapped" />
+                    </Border.GestureRecognizers>
+                </Border>
+
+                <VerticalStackLayout Grid.Column="1" VerticalOptions="Center" Spacing="1">
+                    <Label Text="RENDICIONES DE GASTOS"
+                           FontSize="15"
+                           FontAttributes="Bold"
+                           TextColor="#173847"
+                           CharacterSpacing="0.8"
+                           LineBreakMode="TailTruncation" />
+                    <Label Text="INTAI S.A.C." FontSize="11" TextColor="#6B8290" />
+                </VerticalStackLayout>
+
+                <Button Grid.Column="2"
+                        Text="+ Nueva"
+                        Clicked="OnNuevaRendicionClicked"
+                        BackgroundColor="#176B87"
+                        TextColor="#FFFFFF"
+                        BorderColor="Transparent"
+                        BorderWidth="0"
+                        FontAttributes="Bold"
+                        FontSize="12"
+                        HeightRequest="38"
+                        CornerRadius="19"
+                        Padding="14,0"
+                        VerticalOptions="Center" />
+            </Grid>
+
+            <!-- Lista de Rendiciones / Vista Vacía -->
+            <ScrollView Grid.Row="1" VerticalScrollBarVisibility="Never">
+                <VerticalStackLayout HorizontalOptions="Fill"
+                                     MaximumWidthRequest="500"
+                                     Padding="20,8,20,24"
+                                     Spacing="14">
+
+                    <!-- Resumen de Rendiciones -->
+                    <Grid ColumnDefinitions="*, *" ColumnSpacing="12">
+                        <Border Grid.Column="0"
+                                BackgroundColor="#FFFFFF"
+                                Stroke="Transparent"
+                                StrokeThickness="0"
+                                StrokeShape="RoundRectangle 18"
+                                Padding="16,14">
+                            <VerticalStackLayout Spacing="4">
+                                <Label Text="TOTAL RENDIDO" FontSize="10" FontAttributes="Bold" TextColor="#8293A1" />
+                                <Label x:Name="LblTotalRendido" Text="S/ 0.00" FontSize="20" FontAttributes="Bold" TextColor="#1995C9" />
+                            </VerticalStackLayout>
+                        </Border>
+                        <Border Grid.Column="1"
+                                BackgroundColor="#FFFFFF"
+                                Stroke="#D7E7EE"
+                                StrokeThickness="1"
+                                StrokeShape="RoundRectangle 18"
+                                Padding="16,14">
+                            <VerticalStackLayout Spacing="4">
+                                <Label Text="INFORMES CREADOS" FontSize="10" FontAttributes="Bold" TextColor="#8293A1" />
+                                <Label x:Name="LblCantidadRendiciones" Text="0 informes" FontSize="20" FontAttributes="Bold" TextColor="#173847" />
+                            </VerticalStackLayout>
+                        </Border>
+                    </Grid>
+
+                    <!-- Estado Vacío -->
+                    <Border x:Name="BorderVacio"
+                            IsVisible="False"
+                            BackgroundColor="#FFFFFF"
+                            Stroke="Transparent"
+                            StrokeThickness="0"
+                            StrokeShape="RoundRectangle 20"
+                            Padding="20,28"
+                            Margin="0,4,0,0">
+
+                        <VerticalStackLayout Spacing="10">
+                            <Border BackgroundColor="#EAF5FB"
+                                    Stroke="Transparent"
+                                    StrokeThickness="0"
+                                    StrokeShape="RoundRectangle 28"
+                                    WidthRequest="56"
+                                    HeightRequest="56"
+                                    HorizontalOptions="Center">
+                                <Label Text="📁"
+                                       FontSize="26"
+                                       HorizontalOptions="Center"
+                                       VerticalOptions="Center" />
+                            </Border>
+                            <Label Text="No tienes rendiciones registradas"
+                                   TextColor="#4B6573"
+                                   FontSize="14"
+                                   FontAttributes="Bold"
+                                   HorizontalTextAlignment="Center" />
+                            <Label Text="Pulsa '+ Nueva' para agrupar comprobantes y enviar tu informe de gastos."
+                                   TextColor="#9CB1BC"
+                                   FontSize="12"
+                                   HorizontalTextAlignment="Center" />
+                        </VerticalStackLayout>
+                    </Border>
+
+                    <!-- Lista de elementos -->
+                    <CollectionView x:Name="ListaRendiciones"
+                                    SelectionMode="None">
+                        <CollectionView.ItemTemplate>
+                            <DataTemplate x:DataType="modelos:Rendicion">
+                                <Border BackgroundColor="#FFFFFF"
+                                        Stroke="Transparent"
+                                        StrokeThickness="0"
+                                        StrokeShape="RoundRectangle 16"
+                                        Padding="16"
+                                        Margin="0,0,0,12">
+                                    <Border.GestureRecognizers>
+                                        <TapGestureRecognizer Tapped="OnRendicionTapped" />
+                                    </Border.GestureRecognizers>
+                                    <Grid ColumnDefinitions="*, Auto" RowDefinitions="Auto, Auto, Auto" RowSpacing="4">
+                                        <Label Grid.Row="0" Grid.Column="0"
+                                               Text="{Binding Titulo}"
+                                               FontSize="15"
+                                               FontAttributes="Bold"
+                                               TextColor="#173847"
+                                               LineBreakMode="TailTruncation" />
+
+                                        <Label Grid.Row="0" Grid.Column="1"
+                                               Text="{Binding Total, StringFormat='S/ {0:N2}'}"
+                                               FontSize="16"
+                                               FontAttributes="Bold"
+                                               TextColor="#1995C9" />
+
+                                        <Label Grid.Row="1" Grid.Column="0" Grid.ColumnSpan="2"
+                                               Text="{Binding Descripcion}"
+                                               FontSize="12"
+                                               TextColor="#6B8290"
+                                               LineBreakMode="TailTruncation" />
+
+                                        <HorizontalStackLayout Grid.Row="2" Grid.Column="0" Spacing="8" Margin="0,2,0,0">
+                                            <Label Text="{Binding FechaCreacion, StringFormat='{0:dd/MM/yyyy}'}"
+                                                   FontSize="11.5"
+                                                   TextColor="#8293A1" />
+                                            <Label Text="·" FontSize="11.5" TextColor="#8293A1" />
+                                            <Label Text="{Binding CantidadGastos, StringFormat='{0} comprobante(s)'}"
+                                                   FontSize="11.5"
+                                                   TextColor="#176B87"
+                                                   FontAttributes="Bold" />
+                                        </HorizontalStackLayout>
+
+                                        <Border Grid.Row="2" Grid.Column="1"
+                                                BackgroundColor="#EAF5FB"
+                                                Stroke="Transparent"
+                                                StrokeThickness="0"
+                                                StrokeShape="RoundRectangle 8"
+                                                Padding="8,2"
+                                                HorizontalOptions="End"
+                                                VerticalOptions="Center">
+                                            <Label Text="{Binding Estado}"
+                                                   FontSize="11"
+                                                   FontAttributes="Bold"
+                                                   TextColor="#1995C9" />
+                                        </Border>
+                                    </Grid>
+                                </Border>
+                            </DataTemplate>
+                        </CollectionView.ItemTemplate>
+                    </CollectionView>
+
+                </VerticalStackLayout>
+            </ScrollView>
+        </Grid>
+    </Grid>
+</ContentPage>

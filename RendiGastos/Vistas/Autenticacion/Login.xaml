@@ -1,0 +1,234 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<ContentPage xmlns="http://schemas.microsoft.com/dotnet/2021/maui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2009/xaml"
+             x:Class="RendiGastos.Vistas.Autenticacion.Login"
+             Title="APP DE RENDICIONES - Acceso"
+             Shell.FlyoutBehavior="Disabled"
+             Shell.TabBarIsVisible="False"
+             Shell.NavBarIsVisible="False"
+             SafeAreaEdges="All">
+
+    <ContentPage.Background>
+        <RadialGradientBrush Center="0.5,0.35" Radius="0.85">
+            <GradientStop Color="#FFFFFF" Offset="0.0" />
+            <GradientStop Color="#EAF5FB" Offset="0.5" />
+            <GradientStop Color="#D2ECF7" Offset="1.0" />
+        </RadialGradientBrush>
+    </ContentPage.Background>
+
+    <ContentPage.Resources>
+        <Style x:Key="CampoBorde" TargetType="Border">
+            <Setter Property="BackgroundColor" Value="#F5FAFD" />
+            <Setter Property="Stroke" Value="Transparent" />
+            <Setter Property="StrokeThickness" Value="0" />
+            <Setter Property="StrokeShape" Value="RoundRectangle 16" />
+            <Setter Property="Padding" Value="16,0" />
+            <Setter Property="Margin" Value="0,0,0,12" />
+        </Style>
+        <Style x:Key="CampoEntry" TargetType="Entry">
+            <Setter Property="HeightRequest" Value="48" />
+            <Setter Property="FontSize" Value="14" />
+            <Setter Property="TextColor" Value="#1E3A47" />
+            <Setter Property="PlaceholderColor" Value="#9CB1BC" />
+            <Setter Property="VerticalOptions" Value="Center" />
+            <Setter Property="BackgroundColor" Value="Transparent" />
+        </Style>
+    </ContentPage.Resources>
+
+    <Grid RowDefinitions="Auto,*">
+        <!-- Fondo decorativo: ondas -->
+        <Path Grid.RowSpan="2"
+              Fill="#20B9DEEF"
+              Aspect="Fill"
+              HeightRequest="100"
+              VerticalOptions="End"
+              InputTransparent="True"
+              Data="M0,96L60,112C120,128,240,160,360,154.7C480,149,600,107,720,106.7C840,107,960,149,1080,154.7C1200,160,1320,128,1380,112L1440,96L1440,240L1380,240C1320,240,1200,240,1080,240C960,240,840,240,720,240C600,240,480,240,360,240C240,240,120,240,60,240L0,240Z" />
+
+        <!-- Encabezado alineado con Inicio y resto de vistas -->
+        <Grid Grid.Row="0"
+              ColumnDefinitions="Auto,*"
+              ColumnSpacing="12"
+              Padding="20,14,20,12">
+            <Border BackgroundColor="#1995C9"
+                    Stroke="Transparent"
+                    StrokeThickness="0"
+                    StrokeShape="RoundRectangle 12"
+                    WidthRequest="42"
+                    HeightRequest="42"
+                    VerticalOptions="Center">
+                <Label Text="RG"
+                       TextColor="#FFFFFF"
+                       FontSize="17"
+                       FontAttributes="Bold"
+                       HorizontalOptions="Center"
+                       VerticalOptions="Center" />
+            </Border>
+
+            <VerticalStackLayout Grid.Column="1" VerticalOptions="Center" Spacing="1">
+                <Label Text="APP DE RENDICIONES"
+                       FontSize="15"
+                       FontAttributes="Bold"
+                       TextColor="#173847"
+                       CharacterSpacing="0.8"
+                       LineBreakMode="TailTruncation" />
+                <Label Text="INTAI S.A.C." FontSize="11" TextColor="#6B8290" />
+            </VerticalStackLayout>
+        </Grid>
+
+        <ScrollView Grid.Row="1" VerticalScrollBarVisibility="Never">
+            <!-- Tarjeta del formulario -->
+            <Border x:Name="FormularioContainer"
+                    HorizontalOptions="Fill"
+                    VerticalOptions="Start"
+                    MaximumWidthRequest="500"
+                    Margin="20,8,20,24"
+                    Padding="22,24,22,22"
+                    BackgroundColor="#FFFFFF"
+                    Stroke="Transparent"
+                    StrokeThickness="0"
+                    StrokeShape="RoundRectangle 24">
+
+                <VerticalStackLayout Spacing="0">
+
+                    <Label Text="Iniciar sesión"
+                           FontSize="25"
+                           FontAttributes="Bold"
+                           TextColor="#123342"
+                           HorizontalOptions="Center" />
+
+                    <Label Text="Ingresa para gestionar tus gastos y rendiciones"
+                           FontSize="13"
+                           TextColor="#6B8290"
+                           HorizontalOptions="Center"
+                           HorizontalTextAlignment="Center"
+                           Margin="0,6,0,22" />
+
+                    <Border x:Name="ErrorBorder"
+                            IsVisible="False"
+                            BackgroundColor="#FEE2E2"
+                            Stroke="Transparent"
+                            StrokeThickness="0"
+                            StrokeShape="RoundRectangle 12"
+                            Padding="12,8"
+                            Margin="0,0,0,12">
+                        <Label x:Name="LblError"
+                               TextColor="#991B1B"
+                               FontSize="12"
+                               HorizontalTextAlignment="Center" />
+                    </Border>
+
+                    <!-- Usuario / correo -->
+                    <Border Style="{StaticResource CampoBorde}">
+                        <Entry x:Name="TxtEmail"
+                               Style="{StaticResource CampoEntry}"
+                               Placeholder="Usuario o correo corporativo"
+                               Keyboard="Email"
+                               ReturnType="Next"
+                               Completed="OnEmailCompleted" />
+                    </Border>
+
+                    <!-- Contraseña con mostrar/ocultar -->
+                    <Border Style="{StaticResource CampoBorde}" Margin="0,0,0,14">
+                        <Grid ColumnDefinitions="*,Auto">
+                            <Entry x:Name="TxtPassword"
+                                   Style="{StaticResource CampoEntry}"
+                                   IsPassword="True"
+                                   Placeholder="Contraseña"
+                                   ReturnType="Done"
+                                   Completed="OnPasswordCompleted" />
+                            <Label x:Name="LblMostrar"
+                                   Grid.Column="1"
+                                   Text="Mostrar"
+                                   FontSize="12"
+                                   FontAttributes="Bold"
+                                   TextColor="#1995C9"
+                                   VerticalOptions="Center"
+                                   Padding="8,12">
+                                <Label.GestureRecognizers>
+                                    <TapGestureRecognizer Tapped="OnTogglePasswordTapped" />
+                                </Label.GestureRecognizers>
+                            </Label>
+                        </Grid>
+                    </Border>
+
+                    <!-- Recordarme / Recuperar -->
+                    <Grid ColumnDefinitions="*,Auto" Margin="2,0,2,18">
+                        <HorizontalStackLayout Grid.Column="0" Spacing="4" VerticalOptions="Center">
+                            <CheckBox x:Name="ChkRecordarme" Color="#1995C9" VerticalOptions="Center" />
+                            <Label Text="Recordarme" FontSize="13" TextColor="#6B8290" VerticalOptions="Center" />
+                        </HorizontalStackLayout>
+
+                        <Button Grid.Column="1"
+                                Text="¿Olvidaste tu contraseña?"
+                                Clicked="OnIrARecuperarClicked"
+                                BackgroundColor="Transparent"
+                                BorderWidth="0"
+                                FontSize="12"
+                                FontAttributes="Bold"
+                                TextColor="#1995C9"
+                                HeightRequest="36"
+                                Padding="0"
+                                VerticalOptions="Center" />
+                    </Grid>
+
+                    <Button Text="Ingresar"
+                            Clicked="OnIngresarClicked"
+                            BackgroundColor="#1995C9"
+                            TextColor="#FFFFFF"
+                            BorderWidth="0"
+                            FontAttributes="Bold"
+                            FontSize="16"
+                            HeightRequest="48"
+                            CornerRadius="14" />
+
+                    <HorizontalStackLayout HorizontalOptions="Center" Spacing="6" Margin="0,16,0,0">
+                        <Label Text="¿No tienes una cuenta?" FontSize="13" TextColor="#6B8290" VerticalOptions="Center" />
+                        <Button Text="Regístrate"
+                                Clicked="OnIrARegistroClicked"
+                                BackgroundColor="Transparent"
+                                BorderWidth="0"
+                                TextColor="#1995C9"
+                                FontAttributes="Bold"
+                                FontSize="13"
+                                HeightRequest="36"
+                                Padding="0" />
+                    </HorizontalStackLayout>
+
+                </VerticalStackLayout>
+            </Border>
+        </ScrollView>
+
+        <!-- Splash inicial -->
+        <Grid x:Name="SplashOverlay"
+              Grid.RowSpan="2"
+              BackgroundColor="#FFFFFF"
+              ZIndex="999"
+              IsVisible="True">
+            <VerticalStackLayout x:Name="SplashLogoContainer"
+                                 VerticalOptions="Center"
+                                 HorizontalOptions="Center"
+                                 Spacing="12"
+                                 Opacity="0"
+                                 Scale="0.88">
+                <Label Text="INTAI"
+                       TextColor="#1995C9"
+                       FontSize="44"
+                       FontAttributes="Bold"
+                       CharacterSpacing="10"
+                       HorizontalOptions="Center" />
+                <Label Text="TECNOLOGÍA &amp; INNOVACIÓN"
+                       TextColor="#7997A6"
+                       FontSize="11"
+                       FontAttributes="Bold"
+                       CharacterSpacing="5"
+                       HorizontalOptions="Center" />
+                <ActivityIndicator IsRunning="True"
+                                   Color="#1995C9"
+                                   WidthRequest="28"
+                                   HeightRequest="28"
+                                   Margin="0,16,0,0" />
+            </VerticalStackLayout>
+        </Grid>
+    </Grid>
+</ContentPage>

@@ -1,0 +1,512 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<ContentView xmlns="http://schemas.microsoft.com/dotnet/2021/maui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2009/xaml"
+             x:Class="RendiGastos.Vistas.MenuLateral.Menu.MenuLateral"
+             BackgroundColor="#F4F7FB">
+
+    <Grid RowDefinitions="Auto,*,Auto"
+          BackgroundColor="#F4F7FB"
+          Padding="18,14,18,20">
+
+        <!-- Cabecera corporativa + usuario activo -->
+        <Border Grid.Row="0"
+                Stroke="Transparent"
+                StrokeThickness="0"
+                StrokeShape="RoundRectangle 20"
+                Padding="18,18"
+                Margin="0,8,0,16">
+            <Border.Background>
+                <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                    <GradientStop Color="#124B63" Offset="0" />
+                    <GradientStop Color="#1686A3" Offset="1" />
+                </LinearGradientBrush>
+            </Border.Background>
+
+            <VerticalStackLayout Spacing="14">
+                <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="12">
+                    <Border Grid.Column="0"
+                            BackgroundColor="#28FFFFFF"
+                            Stroke="Transparent"
+                            StrokeThickness="0"
+                            StrokeShape="RoundRectangle 14"
+                            WidthRequest="46"
+                            HeightRequest="46"
+                            VerticalOptions="Center">
+                        <Label Text="RG"
+                               TextColor="#FFFFFF"
+                               FontSize="17"
+                               FontAttributes="Bold"
+                               HorizontalOptions="Center"
+                               VerticalOptions="Center" />
+                    </Border>
+
+                    <VerticalStackLayout Grid.Column="1"
+                                         VerticalOptions="Center"
+                                         Spacing="2">
+                        <Label Text="RendiGastos"
+                               FontSize="17"
+                               FontAttributes="Bold"
+                               TextColor="#FFFFFF" />
+                        <Label Text="INTAI S.A.C."
+                               FontSize="11"
+                               CharacterSpacing="0.8"
+                               TextColor="#B8E6F0" />
+                    </VerticalStackLayout>
+
+                    <Border Grid.Column="2"
+                            BackgroundColor="#24FFFFFF"
+                            Stroke="Transparent"
+                            StrokeThickness="0"
+                            StrokeShape="RoundRectangle 10"
+                            Padding="8,4"
+                            VerticalOptions="Start">
+                        <HorizontalStackLayout Spacing="5" VerticalOptions="Center">
+                            <BoxView WidthRequest="6"
+                                     HeightRequest="6"
+                                     CornerRadius="3"
+                                     Color="#4ADE80"
+                                     VerticalOptions="Center" />
+                            <Label Text="Activo"
+                                   FontSize="10"
+                                   FontAttributes="Bold"
+                                   TextColor="#E2F7FF"
+                                   VerticalOptions="Center" />
+                        </HorizontalStackLayout>
+                    </Border>
+                </Grid>
+
+                <BoxView HeightRequest="1" Color="Transparent" />
+
+                <!-- Usuario conectado -->
+                <Grid ColumnDefinitions="Auto,*" ColumnSpacing="10">
+                    <Grid.GestureRecognizers>
+                        <TapGestureRecognizer Tapped="OnPerfilUsuarioTapped" />
+                    </Grid.GestureRecognizers>
+                    <Border Grid.Column="0"
+                            BackgroundColor="#FFFFFF"
+                            Stroke="Transparent"
+                            StrokeThickness="0"
+                            StrokeShape="RoundRectangle 16"
+                            WidthRequest="32"
+                            HeightRequest="32"
+                            VerticalOptions="Center">
+                        <Label x:Name="LblInicialUsuario"
+                               Text="U"
+                               FontSize="13"
+                               FontAttributes="Bold"
+                               TextColor="#124B63"
+                               HorizontalOptions="Center"
+                               VerticalOptions="Center" />
+                    </Border>
+                    <VerticalStackLayout Grid.Column="1"
+                                         VerticalOptions="Center"
+                                         Spacing="1">
+                        <Label Text="SESIÓN INICIADA"
+                               FontSize="9"
+                               FontAttributes="Bold"
+                               CharacterSpacing="0.9"
+                               TextColor="#B8E6F0" />
+                        <Label x:Name="LblNombreUsuario"
+                               Text=""
+                               IsVisible="False"
+                               FontSize="12"
+                               FontAttributes="Bold"
+                               TextColor="#FFFFFF"
+                               LineBreakMode="TailTruncation" />
+                        <Label x:Name="LblCorreoUsuario"
+                               Text="Usuario corporativo"
+                               FontSize="12"
+                               FontAttributes="Bold"
+                               TextColor="#FFFFFF"
+                               LineBreakMode="TailTruncation" />
+                    </VerticalStackLayout>
+                </Grid>
+            </VerticalStackLayout>
+        </Border>
+
+        <!-- Cuerpo desplazable: Navegación + Acciones rápidas -->
+        <ScrollView Grid.Row="1" VerticalScrollBarVisibility="Never">
+            <VerticalStackLayout Spacing="8">
+
+                <Label Text="NAVEGACIÓN PRINCIPAL"
+                       FontSize="10"
+                       FontAttributes="Bold"
+                       CharacterSpacing="1.2"
+                       TextColor="#8293A1"
+                       Margin="6,2,0,4" />
+
+                <!-- Item: Inicio -->
+                <Border x:Name="ItemInicio"
+                        BackgroundColor="#FFFFFF"
+                        Stroke="Transparent"
+                        StrokeThickness="0"
+                        StrokeShape="RoundRectangle 16"
+                        Padding="12,11">
+                    <Border.GestureRecognizers>
+                        <TapGestureRecognizer Tapped="OnInicioTapped" />
+                    </Border.GestureRecognizers>
+                    <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="12">
+                        <Border Grid.Column="0"
+                                BackgroundColor="#EAF5FB"
+                                Stroke="Transparent"
+                                StrokeThickness="0"
+                                StrokeShape="RoundRectangle 12"
+                                WidthRequest="38"
+                                HeightRequest="38"
+                                VerticalOptions="Center">
+                            <Image Source="inicio.png"
+                                   WidthRequest="20"
+                                   HeightRequest="20"
+                                   HorizontalOptions="Center"
+                                   VerticalOptions="Center" />
+                        </Border>
+                        <VerticalStackLayout Grid.Column="1" VerticalOptions="Center" Spacing="1">
+                            <Label x:Name="LblTituloInicio"
+                                   Text="Inicio"
+                                   FontSize="14"
+                                   FontAttributes="Bold"
+                                   TextColor="#173847" />
+                            <Label Text="Resumen y métricas"
+                                   FontSize="11"
+                                   TextColor="#8293A1" />
+                        </VerticalStackLayout>
+                        <Label Grid.Column="2"
+                               Text="›"
+                               FontSize="20"
+                               FontAttributes="Bold"
+                               TextColor="#9CB1BC"
+                               VerticalOptions="Center"
+                               Margin="0,0,4,0" />
+                    </Grid>
+                </Border>
+
+                <!-- Item: Gastos -->
+                <Border x:Name="ItemGastos"
+                        BackgroundColor="#FFFFFF"
+                        Stroke="Transparent"
+                        StrokeThickness="0"
+                        StrokeShape="RoundRectangle 16"
+                        Padding="12,11">
+                    <Border.GestureRecognizers>
+                        <TapGestureRecognizer Tapped="OnGastosTapped" />
+                    </Border.GestureRecognizers>
+                    <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="12">
+                        <Border Grid.Column="0"
+                                BackgroundColor="#EAF5FB"
+                                Stroke="Transparent"
+                                StrokeThickness="0"
+                                StrokeShape="RoundRectangle 12"
+                                WidthRequest="38"
+                                HeightRequest="38"
+                                VerticalOptions="Center">
+                            <Image Source="gastos.png"
+                                   WidthRequest="20"
+                                   HeightRequest="20"
+                                   HorizontalOptions="Center"
+                                   VerticalOptions="Center" />
+                        </Border>
+                        <VerticalStackLayout Grid.Column="1" VerticalOptions="Center" Spacing="1">
+                            <Label x:Name="LblTituloGastos"
+                                   Text="Mis Gastos"
+                                   FontSize="14"
+                                   FontAttributes="Bold"
+                                   TextColor="#173847" />
+                            <Label Text="Comprobantes registrados"
+                                   FontSize="11"
+                                   TextColor="#8293A1" />
+                        </VerticalStackLayout>
+                        <Label Grid.Column="2"
+                               Text="›"
+                               FontSize="20"
+                               FontAttributes="Bold"
+                               TextColor="#9CB1BC"
+                               VerticalOptions="Center"
+                               Margin="0,0,4,0" />
+                    </Grid>
+                </Border>
+
+                <!-- Item: Scanit -->
+                <Border x:Name="ItemScanit"
+                        BackgroundColor="#FFFFFF"
+                        Stroke="Transparent"
+                        StrokeThickness="0"
+                        StrokeShape="RoundRectangle 16"
+                        Padding="12,11">
+                    <Border.GestureRecognizers>
+                        <TapGestureRecognizer Tapped="OnScanitTapped" />
+                    </Border.GestureRecognizers>
+                    <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="12">
+                        <Border Grid.Column="0"
+                                BackgroundColor="#EAF5FB"
+                                Stroke="Transparent"
+                                StrokeThickness="0"
+                                StrokeShape="RoundRectangle 12"
+                                WidthRequest="38"
+                                HeightRequest="38"
+                                VerticalOptions="Center">
+                            <Image Source="camara.png"
+                                   WidthRequest="20"
+                                   HeightRequest="20"
+                                   HorizontalOptions="Center"
+                                   VerticalOptions="Center" />
+                        </Border>
+                        <VerticalStackLayout Grid.Column="1" VerticalOptions="Center" Spacing="1">
+                            <Label x:Name="LblTituloScanit"
+                                   Text="Scanit OCR"
+                                   FontSize="14"
+                                   FontAttributes="Bold"
+                                   TextColor="#173847" />
+                            <Label Text="Escanear comprobante"
+                                   FontSize="11"
+                                   TextColor="#8293A1" />
+                        </VerticalStackLayout>
+                        <Label Grid.Column="2"
+                               Text="›"
+                               FontSize="20"
+                               FontAttributes="Bold"
+                               TextColor="#9CB1BC"
+                               VerticalOptions="Center"
+                               Margin="0,0,4,0" />
+                    </Grid>
+                </Border>
+
+                <!-- Item: Rendiciones -->
+                <Border x:Name="ItemRendiciones"
+                        BackgroundColor="#FFFFFF"
+                        Stroke="Transparent"
+                        StrokeThickness="0"
+                        StrokeShape="RoundRectangle 16"
+                        Padding="12,11">
+                    <Border.GestureRecognizers>
+                        <TapGestureRecognizer Tapped="OnRendicionesTapped" />
+                    </Border.GestureRecognizers>
+                    <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="12">
+                        <Border Grid.Column="0"
+                                BackgroundColor="#EAF5FB"
+                                Stroke="Transparent"
+                                StrokeThickness="0"
+                                StrokeShape="RoundRectangle 12"
+                                WidthRequest="38"
+                                HeightRequest="38"
+                                VerticalOptions="Center">
+                            <Image Source="documento.png"
+                                   WidthRequest="20"
+                                   HeightRequest="20"
+                                   HorizontalOptions="Center"
+                                   VerticalOptions="Center" />
+                        </Border>
+                        <VerticalStackLayout Grid.Column="1" VerticalOptions="Center" Spacing="1">
+                            <Label x:Name="LblTituloRendiciones"
+                                   Text="Rendiciones"
+                                   FontSize="14"
+                                   FontAttributes="Bold"
+                                   TextColor="#173847" />
+                            <Label Text="Informes y estados"
+                                   FontSize="11"
+                                   TextColor="#8293A1" />
+                        </VerticalStackLayout>
+                        <Label Grid.Column="2"
+                               Text="›"
+                               FontSize="20"
+                               FontAttributes="Bold"
+                               TextColor="#9CB1BC"
+                               VerticalOptions="Center"
+                               Margin="0,0,4,0" />
+                    </Grid>
+                </Border>
+
+                <!-- Configuración y cuenta -->
+                <Label Text="CONFIGURACIÓN Y CUENTA"
+                       FontSize="10"
+                       FontAttributes="Bold"
+                       CharacterSpacing="1.2"
+                       TextColor="#8293A1"
+                       Margin="6,10,0,4" />
+
+                <!-- Item: Configuración -->
+                <Border x:Name="ItemConfiguracion"
+                        BackgroundColor="#FFFFFF"
+                        Stroke="Transparent"
+                        StrokeThickness="0"
+                        StrokeShape="RoundRectangle 16"
+                        Padding="12,11">
+                    <Border.GestureRecognizers>
+                        <TapGestureRecognizer Tapped="OnConfiguracionTapped" />
+                    </Border.GestureRecognizers>
+                    <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="12">
+                        <Border Grid.Column="0"
+                                BackgroundColor="#EAF5FB"
+                                Stroke="Transparent"
+                                StrokeThickness="0"
+                                StrokeShape="RoundRectangle 12"
+                                WidthRequest="38"
+                                HeightRequest="38"
+                                VerticalOptions="Center">
+                            <Label Text="C"
+                                   FontSize="15"
+                                   FontAttributes="Bold"
+                                   TextColor="#176B87"
+                                   HorizontalOptions="Center"
+                                   VerticalOptions="Center" />
+                        </Border>
+                        <VerticalStackLayout Grid.Column="1" VerticalOptions="Center" Spacing="1">
+                            <Label x:Name="LblTituloConfiguracion"
+                                   Text="Configuración"
+                                   FontSize="14"
+                                   FontAttributes="Bold"
+                                   TextColor="#173847" />
+                            <Label Text="Cuenta, app y preferencias"
+                                   FontSize="11"
+                                   TextColor="#8293A1" />
+                        </VerticalStackLayout>
+                        <Label Grid.Column="2"
+                               Text="›"
+                               FontSize="20"
+                               FontAttributes="Bold"
+                               TextColor="#9CB1BC"
+                               VerticalOptions="Center"
+                               Margin="0,0,4,0" />
+                    </Grid>
+                </Border>
+
+                <!-- Item: Acerca de RendiGastos -->
+                <Border x:Name="ItemAcercaDe"
+                        BackgroundColor="#FFFFFF"
+                        Stroke="Transparent"
+                        StrokeThickness="0"
+                        StrokeShape="RoundRectangle 16"
+                        Padding="12,11">
+                    <Border.GestureRecognizers>
+                        <TapGestureRecognizer Tapped="OnAcercaDeTapped" />
+                    </Border.GestureRecognizers>
+                    <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="12">
+                        <Border Grid.Column="0"
+                                BackgroundColor="#EAF5FB"
+                                Stroke="Transparent"
+                                StrokeThickness="0"
+                                StrokeShape="RoundRectangle 12"
+                                WidthRequest="38"
+                                HeightRequest="38"
+                                VerticalOptions="Center">
+                            <Label Text="A"
+                                   FontSize="15"
+                                   FontAttributes="Bold"
+                                   TextColor="#176B87"
+                                   HorizontalOptions="Center"
+                                   VerticalOptions="Center" />
+                        </Border>
+                        <VerticalStackLayout Grid.Column="1" VerticalOptions="Center" Spacing="1">
+                            <Label x:Name="LblTituloAcercaDe"
+                                   Text="Acerca de RendiGastos"
+                                   FontSize="14"
+                                   FontAttributes="Bold"
+                                   TextColor="#173847" />
+                            <Label Text="Versión, términos y soporte"
+                                   FontSize="11"
+                                   TextColor="#8293A1" />
+                        </VerticalStackLayout>
+                        <Label Grid.Column="2"
+                               Text="›"
+                               FontSize="20"
+                               FontAttributes="Bold"
+                               TextColor="#9CB1BC"
+                               VerticalOptions="Center"
+                               Margin="0,0,4,0" />
+                    </Grid>
+                </Border>
+
+                <!-- Acciones rápidas -->
+                <Label Text="ACCIONES RÁPIDAS"
+                       FontSize="10"
+                       FontAttributes="Bold"
+                       CharacterSpacing="1.2"
+                       TextColor="#8293A1"
+                       Margin="6,10,0,4" />
+
+                <Grid ColumnDefinitions="*,*" ColumnSpacing="10">
+                    <Border Grid.Column="0"
+                            BackgroundColor="#176B87"
+                            Stroke="Transparent"
+                            StrokeThickness="0"
+                            StrokeShape="RoundRectangle 14"
+                            Padding="12,12">
+                        <Border.GestureRecognizers>
+                            <TapGestureRecognizer Tapped="OnNuevoGastoTapped" />
+                        </Border.GestureRecognizers>
+                        <VerticalStackLayout Spacing="3" HorizontalOptions="Center">
+                            <Label Text="+ Gasto"
+                                   FontSize="13"
+                                   FontAttributes="Bold"
+                                   TextColor="#FFFFFF"
+                                   HorizontalTextAlignment="Center" />
+                            <Label Text="Registrar"
+                                   FontSize="10"
+                                   TextColor="#D9EDF2"
+                                   HorizontalTextAlignment="Center" />
+                        </VerticalStackLayout>
+                    </Border>
+
+                    <Border Grid.Column="1"
+                            BackgroundColor="#FFFFFF"
+                            Stroke="#1995C9"
+                            StrokeThickness="1"
+                            StrokeShape="RoundRectangle 14"
+                            Padding="12,12">
+                        <Border.GestureRecognizers>
+                            <TapGestureRecognizer Tapped="OnNuevaRendicionTapped" />
+                        </Border.GestureRecognizers>
+                        <VerticalStackLayout Spacing="3" HorizontalOptions="Center">
+                            <Label Text="+ Rendición"
+                                   FontSize="13"
+                                   FontAttributes="Bold"
+                                   TextColor="#176B87"
+                                   HorizontalTextAlignment="Center" />
+                            <Label Text="Crear informe"
+                                   FontSize="10"
+                                   TextColor="#6B8290"
+                                   HorizontalTextAlignment="Center" />
+                        </VerticalStackLayout>
+                    </Border>
+                </Grid>
+
+            </VerticalStackLayout>
+        </ScrollView>
+
+        <!-- Pie del menú: Cerrar sesión y versión -->
+        <VerticalStackLayout Grid.Row="2" Spacing="10" Margin="0,12,0,0">
+            <BoxView HeightRequest="1" Color="#E2E8EF" />
+
+            <Border BackgroundColor="#FEE2E2"
+                    Stroke="Transparent"
+                    StrokeThickness="0"
+                    StrokeShape="RoundRectangle 14"
+                    HeightRequest="46"
+                    Padding="16,0">
+                <Border.GestureRecognizers>
+                    <TapGestureRecognizer Tapped="OnCerrarSesionTapped" />
+                </Border.GestureRecognizers>
+                <Grid ColumnDefinitions="*,Auto" VerticalOptions="Center">
+                    <Label Grid.Column="0"
+                           Text="Cerrar sesión"
+                           TextColor="#991B1B"
+                           FontSize="14"
+                           FontAttributes="Bold"
+                           VerticalOptions="Center" />
+                    <Label Grid.Column="1"
+                           Text="↪"
+                           TextColor="#991B1B"
+                           FontSize="16"
+                           FontAttributes="Bold"
+                           VerticalOptions="Center" />
+                </Grid>
+            </Border>
+
+            <Label x:Name="LblVersionMenu"
+                   Text="RendiGastos · INTAI S.A.C."
+                   FontSize="10"
+                   TextColor="#9CB1BC"
+                   HorizontalTextAlignment="Center" />
+        </VerticalStackLayout>
+
+    </Grid>
+</ContentView>

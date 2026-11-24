@@ -1,0 +1,313 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<ContentPage xmlns="http://schemas.microsoft.com/dotnet/2021/maui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2009/xaml"
+             xmlns:modelos="clr-namespace:RendiGastos.Modelos.Gastos"
+             x:Class="RendiGastos.Vistas.Gastos.Gastos"
+             Title="Gastos"
+             Shell.NavBarIsVisible="False"
+             SafeAreaEdges="All"
+             BackgroundColor="#F4F7FB">
+
+    <Grid RowDefinitions="Auto, Auto, Auto, *">
+
+        <!-- Barra superior -->
+        <Grid Grid.Row="0"
+              ColumnDefinitions="Auto, *, Auto, Auto"
+              ColumnSpacing="8"
+              Padding="20,14,20,10">
+
+            <Border Grid.Column="0"
+                    BackgroundColor="#176B87"
+                    Stroke="Transparent"
+                    StrokeThickness="0"
+                    StrokeShape="RoundRectangle 12"
+                    WidthRequest="42"
+                    HeightRequest="42"
+                    VerticalOptions="Center">
+                <Label Text="☰"
+                       TextColor="#FFFFFF"
+                       FontSize="22"
+                       FontAttributes="Bold"
+                       HorizontalOptions="Center"
+                       VerticalOptions="Center" />
+                <Border.GestureRecognizers>
+                    <TapGestureRecognizer Tapped="OnAbrirMenuTapped" />
+                </Border.GestureRecognizers>
+            </Border>
+
+            <VerticalStackLayout Grid.Column="1" VerticalOptions="Center" Spacing="1" Margin="4,0,0,0">
+                <Label Text="MIS GASTOS"
+                       FontSize="15"
+                       FontAttributes="Bold"
+                       TextColor="#173847"
+                       CharacterSpacing="0.8"
+                       LineBreakMode="TailTruncation" />
+                <Label Text="INTAI S.A.C." FontSize="11" TextColor="#6B8290" />
+            </VerticalStackLayout>
+
+            <Button Grid.Column="2"
+                    Text="⚡ Scanit"
+                    Clicked="OnIrAScanitClicked"
+                    BackgroundColor="#E0F2FE"
+                    TextColor="#0284C7"
+                    BorderWidth="0"
+                    FontAttributes="Bold"
+                    FontSize="12"
+                    HeightRequest="36"
+                    CornerRadius="12"
+                    Padding="12,0"
+                    VerticalOptions="Center" />
+
+            <Button Grid.Column="3"
+                    Text="+ Nuevo"
+                    Clicked="OnNuevoGastoClicked"
+                    BackgroundColor="#176B87"
+                    TextColor="#FFFFFF"
+                    BorderWidth="0"
+                    FontAttributes="Bold"
+                    FontSize="12"
+                    HeightRequest="36"
+                    CornerRadius="12"
+                    Padding="14,0"
+                    VerticalOptions="Center" />
+        </Grid>
+
+        <!-- Buscador (sin el TapGestureRecognizer erróneo que abría el menú) -->
+        <Border Grid.Row="1"
+                BackgroundColor="#FFFFFF"
+                Stroke="Transparent"
+                StrokeThickness="0"
+                StrokeShape="RoundRectangle 16"
+                Padding="14,0"
+                Margin="20,6,20,6"
+                HeightRequest="46">
+            <Grid ColumnDefinitions="Auto, *, Auto">
+                <Label Grid.Column="0"
+                       Text="🔍"
+                       FontSize="15"
+                       VerticalOptions="Center"
+                       Margin="0,0,8,0" />
+                <Entry x:Name="TxtBusqueda"
+                       Grid.Column="1"
+                       Placeholder="Buscar por proveedor, descripción, RUC o categoría..."
+                       TextColor="#173847"
+                       PlaceholderColor="#9CB1BC"
+                       FontSize="13.5"
+                       HeightRequest="46"
+                       BackgroundColor="Transparent"
+                       VerticalOptions="Center" />
+                <Button Grid.Column="2"
+                        Text="✕"
+                        Clicked="OnLimpiarBusquedaClicked"
+                        BackgroundColor="Transparent"
+                        BorderWidth="0"
+                        TextColor="#9CB1BC"
+                        FontSize="14"
+                        Padding="4,0"
+                        IsVisible="False"
+                        x:Name="BtnLimpiar"
+                        VerticalOptions="Center" />
+            </Grid>
+        </Border>
+
+        <!-- Filtros por estado -->
+        <ScrollView Grid.Row="2"
+                    Orientation="Horizontal"
+                    HorizontalScrollBarVisibility="Never"
+                    Padding="20,6,20,6">
+            <HorizontalStackLayout Spacing="8" x:Name="FiltrosPanel">
+                <Border x:Name="FiltroTodos"
+                        BackgroundColor="#176B87"
+                        Stroke="Transparent"
+                        StrokeThickness="0"
+                        StrokeShape="RoundRectangle 16"
+                        Padding="14,8"
+                        MinimumWidthRequest="70">
+                    <Label x:Name="LblFiltroTodos"
+                           Text="Todos"
+                           TextColor="#FFFFFF"
+                           FontSize="12"
+                           FontAttributes="Bold"
+                           HorizontalOptions="Center" />
+                </Border>
+                <Border x:Name="FiltroPendientes"
+                        BackgroundColor="#FFFFFF"
+                        Stroke="#E5EAF0"
+                        StrokeThickness="0"
+                        StrokeShape="RoundRectangle 16"
+                        Padding="14,8"
+                        MinimumWidthRequest="90">
+                    <Label x:Name="LblFiltroPendientes"
+                           Text="Pendientes"
+                           TextColor="#6B8290"
+                           FontSize="12"
+                           FontAttributes="Bold"
+                           HorizontalOptions="Center" />
+                </Border>
+                <Border x:Name="FiltroAprobados"
+                        BackgroundColor="#FFFFFF"
+                        Stroke="#E5EAF0"
+                        StrokeThickness="0"
+                        StrokeShape="RoundRectangle 16"
+                        Padding="14,8"
+                        MinimumWidthRequest="90">
+                    <Label x:Name="LblFiltroAprobados"
+                           Text="Aprobados"
+                           TextColor="#6B8290"
+                           FontSize="12"
+                           FontAttributes="Bold"
+                           HorizontalOptions="Center" />
+                </Border>
+                <Border x:Name="FiltroRechazados"
+                        BackgroundColor="#FFFFFF"
+                        Stroke="#E5EAF0"
+                        StrokeThickness="0"
+                        StrokeShape="RoundRectangle 16"
+                        Padding="14,8"
+                        MinimumWidthRequest="90">
+                    <Label x:Name="LblFiltroRechazados"
+                           Text="Rechazados"
+                           TextColor="#6B8290"
+                           FontSize="12"
+                           FontAttributes="Bold"
+                           HorizontalOptions="Center" />
+                </Border>
+            </HorizontalStackLayout>
+        </ScrollView>
+
+        <!-- Lista de Gastos / Vista Vacía -->
+        <ScrollView Grid.Row="3" VerticalScrollBarVisibility="Never">
+            <VerticalStackLayout MaximumWidthRequest="500"
+                                 HorizontalOptions="Fill"
+                                 Padding="20,8,20,24"
+                                 Spacing="14">
+
+                <!-- Contador y suma filtrada -->
+                <Grid ColumnDefinitions="*, Auto">
+                    <Label x:Name="LblContador"
+                           Grid.Column="0"
+                           Text="0 gastos"
+                           FontSize="12"
+                           FontAttributes="Bold"
+                           TextColor="#8293A1"
+                           VerticalOptions="Center" />
+                    <Label x:Name="LblSumaFiltrada"
+                           Grid.Column="1"
+                           Text="Total: S/ 0.00"
+                           FontSize="12"
+                           FontAttributes="Bold"
+                           TextColor="#176B87"
+                           VerticalOptions="Center" />
+                </Grid>
+
+                <!-- Estado Vacío -->
+                <Border x:Name="BorderVacio"
+                        IsVisible="False"
+                        BackgroundColor="#FFFFFF"
+                        Stroke="#E5EAF0"
+                        StrokeThickness="0"
+                        StrokeShape="RoundRectangle 20"
+                        Padding="20,26">
+
+                    <VerticalStackLayout Spacing="10">
+                        <Border BackgroundColor="#EAF5FB"
+                                Stroke="Transparent"
+                                StrokeThickness="0"
+                                StrokeShape="RoundRectangle 28"
+                                WidthRequest="56"
+                                HeightRequest="56"
+                                HorizontalOptions="Center">
+                            <Label Text="🧾"
+                                   FontSize="26"
+                                   HorizontalOptions="Center"
+                                   VerticalOptions="Center" />
+                        </Border>
+                        <Label Text="No se encontraron gastos"
+                               TextColor="#4B6573"
+                               FontSize="14"
+                               FontAttributes="Bold"
+                               HorizontalTextAlignment="Center" />
+                        <Label Text="Pulsa '⚡ Scanit' para escanear una boleta/factura o '+ Nuevo' para ingreso manual."
+                               TextColor="#9CB1BC"
+                               FontSize="12"
+                               HorizontalTextAlignment="Center" />
+                    </VerticalStackLayout>
+                </Border>
+
+                <!-- Lista de elementos con TapGestureRecognizer conectado a OnGastoTapped -->
+                <CollectionView x:Name="ListaGastos"
+                                SelectionMode="None">
+                    <CollectionView.ItemTemplate>
+                        <DataTemplate x:DataType="modelos:Gasto">
+                            <Border BackgroundColor="#FFFFFF"
+                                    Stroke="Transparent"
+                                    StrokeThickness="0"
+                                    StrokeShape="RoundRectangle 16"
+                                    Padding="14,12"
+                                    Margin="0,0,0,10">
+                                <Border.GestureRecognizers>
+                                    <TapGestureRecognizer Tapped="OnGastoTapped" />
+                                </Border.GestureRecognizers>
+                                <Grid ColumnDefinitions="Auto, *, Auto" ColumnSpacing="12">
+                                    <Border Grid.Column="0"
+                                            BackgroundColor="#EAF5FB"
+                                            Stroke="Transparent"
+                                            StrokeThickness="0"
+                                            StrokeShape="RoundRectangle 12"
+                                            WidthRequest="44"
+                                            HeightRequest="44"
+                                            VerticalOptions="Center">
+                                        <Label Text="🧾"
+                                               FontSize="20"
+                                               HorizontalOptions="Center"
+                                               VerticalOptions="Center" />
+                                    </Border>
+
+                                    <VerticalStackLayout Grid.Column="1" VerticalOptions="Center" Spacing="3">
+                                        <Label Text="{Binding Descripcion}"
+                                               FontSize="14.5"
+                                               FontAttributes="Bold"
+                                               TextColor="#173847"
+                                               LineBreakMode="TailTruncation" />
+
+                                        <HorizontalStackLayout Spacing="6">
+                                            <Label Text="{Binding Fecha, StringFormat='{0:dd/MM/yyyy}'}"
+                                                   FontSize="12"
+                                                   TextColor="#6B8290" />
+                                            <Label Text="·" FontSize="12" TextColor="#9CB1BC" />
+                                            <Label Text="{Binding Categoria.Nombre}"
+                                                   FontSize="12"
+                                                   TextColor="#1995C9"
+                                                   LineBreakMode="TailTruncation" />
+                                        </HorizontalStackLayout>
+                                    </VerticalStackLayout>
+
+                                    <VerticalStackLayout Grid.Column="2" VerticalOptions="Center" HorizontalOptions="End" Spacing="4">
+                                        <Label Text="{Binding Monto, StringFormat='S/ {0:N2}'}"
+                                               FontSize="15.5"
+                                               FontAttributes="Bold"
+                                               TextColor="#1995C9"
+                                               HorizontalTextAlignment="End" />
+
+                                        <Border BackgroundColor="#EAF5FB"
+                                                Stroke="Transparent"
+                                                StrokeThickness="0"
+                                                StrokeShape="RoundRectangle 10"
+                                                Padding="8,2"
+                                                HorizontalOptions="End">
+                                            <Label Text="{Binding Estado}"
+                                                   FontSize="10.5"
+                                                   FontAttributes="Bold"
+                                                   TextColor="#176B87" />
+                                        </Border>
+                                    </VerticalStackLayout>
+                                </Grid>
+                            </Border>
+                        </DataTemplate>
+                    </CollectionView.ItemTemplate>
+                </CollectionView>
+
+            </VerticalStackLayout>
+        </ScrollView>
+    </Grid>
+</ContentPage>

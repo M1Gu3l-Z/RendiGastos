@@ -1,0 +1,309 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<ContentPage xmlns="http://schemas.microsoft.com/dotnet/2021/maui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2009/xaml"
+             xmlns:modelos="clr-namespace:RendiGastos.Modelos.Gastos"
+             x:Class="RendiGastos.Vistas.Gastos.DetalleGasto"
+             Title="Detalle del Gasto"
+             Shell.NavBarIsVisible="False"
+             SafeAreaEdges="All"
+             BackgroundColor="#F4F7FB">
+
+    <Grid RowDefinitions="Auto, *">
+
+        <!-- BARRA SUPERIOR -->
+        <Border Grid.Row="0"
+                BackgroundColor="#FFFFFF"
+                Stroke="Transparent"
+                StrokeThickness="0"
+                Padding="20,14,20,12">
+            <Grid ColumnDefinitions="Auto, *, Auto" ColumnSpacing="12">
+                <Button Grid.Column="0"
+                        Text="←"
+                        Clicked="OnVolverClicked"
+                        BackgroundColor="#F3F8FC"
+                        TextColor="#15345B"
+                        BorderColor="Transparent"
+                        BorderWidth="0"
+                        FontSize="18"
+                        FontAttributes="Bold"
+                        WidthRequest="42"
+                        HeightRequest="42"
+                        CornerRadius="12"
+                        Padding="0" />
+
+                <VerticalStackLayout Grid.Column="1" VerticalOptions="Center" Spacing="1">
+                    <Label Text="Detalle del Gasto"
+                           FontSize="18"
+                           FontAttributes="Bold"
+                           TextColor="#15345B" />
+                    <Label Text="INTAI S.A.C. · Comprobante Registrado"
+                           FontSize="11.5"
+                           TextColor="#5C768D" />
+                </VerticalStackLayout>
+
+                <Button Grid.Column="2"
+                        Text="🗑"
+                        Clicked="OnEliminarClicked"
+                        BackgroundColor="#FEE2E2"
+                        TextColor="#991B1B"
+                        BorderColor="Transparent"
+                        BorderWidth="0"
+                        FontSize="15"
+                        FontAttributes="Bold"
+                        WidthRequest="42"
+                        HeightRequest="42"
+                        CornerRadius="12"
+                        Padding="0" />
+            </Grid>
+        </Border>
+
+        <!-- CONTENIDO PRINCIPAL ADAPTATIVO -->
+        <ScrollView Grid.Row="1" VerticalScrollBarVisibility="Never">
+            <VerticalStackLayout HorizontalOptions="Fill"
+                                 MaximumWidthRequest="500"
+                                 Padding="20,12,20,24"
+                                 Spacing="14">
+
+                <!-- ÁREA DEL COMPROBANTE E INDICADORES (CardPrincipal) -->
+                <Border x:Name="CardPrincipal"
+                        BackgroundColor="#FFFFFF"
+                        Stroke="Transparent"
+                        StrokeThickness="0"
+                        StrokeShape="RoundRectangle 18"
+                        Padding="16"
+                        IsVisible="False">
+                    <VerticalStackLayout Spacing="14">
+
+                        <!-- Fila superior: Indicador Scanit + Estado del gasto -->
+                        <Grid ColumnDefinitions="Auto, *, Auto">
+                            <Border x:Name="BadgeOrigen"
+                                    Grid.Column="0"
+                                    BackgroundColor="#E8F4FA"
+                                    Stroke="Transparent"
+                                    StrokeThickness="0"
+                                    StrokeShape="RoundRectangle 8"
+                                    Padding="10,4"
+                                    VerticalOptions="Center">
+                                <Label x:Name="LblOrigen"
+                                       Text="Scanit ⚡"
+                                       FontSize="11"
+                                       FontAttributes="Bold"
+                                       TextColor="#1995C9" />
+                            </Border>
+
+                            <Border x:Name="BorderEstado"
+                                    Grid.Column="2"
+                                    BackgroundColor="#E8F8F0"
+                                    Stroke="Transparent"
+                                    StrokeThickness="0"
+                                    StrokeShape="RoundRectangle 8"
+                                    Padding="12,4"
+                                    VerticalOptions="Center">
+                                <Label x:Name="LblEstado"
+                                       FontSize="12"
+                                       FontAttributes="Bold"
+                                       TextColor="#1E8E53" />
+                            </Border>
+                        </Grid>
+
+                        <BoxView HeightRequest="1" BackgroundColor="#DCE8F2" />
+
+                        <!-- Vista resumida del comprobante y monto total -->
+                        <Grid ColumnDefinitions="Auto, *" ColumnSpacing="14">
+                            <Border Grid.Column="0"
+                                    BackgroundColor="#F3F8FC"
+                                    Stroke="Transparent"
+                                    StrokeThickness="0"
+                                    StrokeShape="RoundRectangle 14"
+                                    WidthRequest="64"
+                                    HeightRequest="64"
+                                    VerticalOptions="Center">
+                                <Image Source="documento.png"
+                                       WidthRequest="30"
+                                       HeightRequest="30"
+                                       HorizontalOptions="Center"
+                                       VerticalOptions="Center" />
+                            </Border>
+
+                            <VerticalStackLayout Grid.Column="1" VerticalOptions="Center" Spacing="4">
+                                <Label Text="IMPORTE TOTAL"
+                                       FontSize="11"
+                                       FontAttributes="Bold"
+                                       TextColor="#5C768D"
+                                       CharacterSpacing="0.5" />
+                                <HorizontalStackLayout Spacing="6" VerticalOptions="Center">
+                                    <Label x:Name="LblSimboloMoneda"
+                                           Text="S/"
+                                           FontSize="18"
+                                           FontAttributes="Bold"
+                                           TextColor="#15345B"
+                                           VerticalOptions="End"
+                                           Margin="0,0,0,3" />
+                                    <Label x:Name="LblMonto"
+                                           Text="0.00"
+                                           FontSize="28"
+                                           FontAttributes="Bold"
+                                           TextColor="#1995C9" />
+                                </HorizontalStackLayout>
+                            </VerticalStackLayout>
+                        </Grid>
+
+                    </VerticalStackLayout>
+                </Border>
+
+                <!-- SECCIONES: DATOS GENERALES Y FISCALES (CardDetalles) -->
+                <Border x:Name="CardDetalles"
+                        BackgroundColor="#FFFFFF"
+                        Stroke="Transparent"
+                        StrokeThickness="0"
+                        StrokeShape="RoundRectangle 18"
+                        Padding="16"
+                        IsVisible="False">
+                    <VerticalStackLayout Spacing="12">
+
+                        <Label Text="Datos generales y fiscales"
+                               FontSize="15"
+                               FontAttributes="Bold"
+                               TextColor="#15345B" />
+
+                        <BoxView HeightRequest="1" BackgroundColor="#DCE8F2" />
+
+                        <!-- Proveedor / Descripción -->
+                        <Grid ColumnDefinitions="Auto, *" ColumnSpacing="12">
+                            <Label Grid.Column="0" Text="Descripción / Proveedor" FontSize="13" TextColor="#5C768D" VerticalOptions="Center" />
+                            <Label x:Name="LblDescripcion" Grid.Column="1" FontSize="13.5" FontAttributes="Bold" TextColor="#15345B" HorizontalOptions="End" HorizontalTextAlignment="End" />
+                        </Grid>
+
+                        <BoxView HeightRequest="1" BackgroundColor="#DCE8F2" />
+
+                        <!-- Fecha -->
+                        <Grid ColumnDefinitions="Auto, *" ColumnSpacing="12">
+                            <Label Grid.Column="0" Text="Fecha de emisión" FontSize="13" TextColor="#5C768D" VerticalOptions="Center" />
+                            <Label x:Name="LblFecha" Grid.Column="1" FontSize="13.5" FontAttributes="Bold" TextColor="#15345B" HorizontalOptions="End" />
+                        </Grid>
+
+                        <BoxView HeightRequest="1" BackgroundColor="#DCE8F2" />
+
+                        <!-- Categoría -->
+                        <Grid ColumnDefinitions="Auto, *" ColumnSpacing="12">
+                            <Label Grid.Column="0" Text="Categoría" FontSize="13" TextColor="#5C768D" VerticalOptions="Center" />
+                            <Label x:Name="LblCategoria" Grid.Column="1" FontSize="13.5" FontAttributes="Bold" TextColor="#1995C9" HorizontalOptions="End" />
+                        </Grid>
+
+                        <BoxView HeightRequest="1" BackgroundColor="#DCE8F2" />
+
+                        <!-- Tipo de documento -->
+                        <Grid ColumnDefinitions="Auto, *" ColumnSpacing="12">
+                            <Label Grid.Column="0" Text="Tipo de comprobante" FontSize="13" TextColor="#5C768D" VerticalOptions="Center" />
+                            <Label x:Name="LblComprobante" Grid.Column="1" FontSize="13.5" FontAttributes="Bold" TextColor="#15345B" HorizontalOptions="End" />
+                        </Grid>
+
+                        <BoxView HeightRequest="1" BackgroundColor="#DCE8F2" />
+
+                        <!-- RUC Emisor -->
+                        <Grid ColumnDefinitions="Auto, *" ColumnSpacing="12">
+                            <Label Grid.Column="0" Text="RUC Emisor" FontSize="13" TextColor="#5C768D" VerticalOptions="Center" />
+                            <Label x:Name="LblRuc" Grid.Column="1" FontSize="13.5" FontAttributes="Bold" TextColor="#15345B" HorizontalOptions="End" />
+                        </Grid>
+
+                        <BoxView HeightRequest="1" BackgroundColor="#DCE8F2" />
+
+                        <!-- Serie - Número -->
+                        <Grid ColumnDefinitions="Auto, *" ColumnSpacing="12">
+                            <Label Grid.Column="0" Text="Serie - Correlativo" FontSize="13" TextColor="#5C768D" VerticalOptions="Center" />
+                            <Label x:Name="LblSerieNumero" Grid.Column="1" FontSize="13.5" FontAttributes="Bold" TextColor="#15345B" HorizontalOptions="End" />
+                        </Grid>
+
+                        <BoxView HeightRequest="1" BackgroundColor="#DCE8F2" />
+
+                        <!-- Subtotal e IGV -->
+                        <Grid ColumnDefinitions="*, *" ColumnSpacing="12">
+                            <VerticalStackLayout Grid.Column="0" Spacing="2">
+                                <Label Text="Op. Gravada (Subtotal)" FontSize="11.5" TextColor="#5C768D" />
+                                <Label x:Name="LblSubtotal" Text="S/ 0.00" FontSize="13.5" FontAttributes="Bold" TextColor="#15345B" />
+                            </VerticalStackLayout>
+                            <VerticalStackLayout Grid.Column="1" Spacing="2" HorizontalOptions="End">
+                                <Label Text="IGV (18%)" FontSize="11.5" TextColor="#5C768D" HorizontalTextAlignment="End" />
+                                <Label x:Name="LblIgv" Text="S/ 0.00" FontSize="13.5" FontAttributes="Bold" TextColor="#15345B" HorizontalTextAlignment="End" />
+                            </VerticalStackLayout>
+                        </Grid>
+
+                        <!-- Acciones rápidas de estado -->
+                        <BoxView HeightRequest="1" BackgroundColor="#DCE8F2" Margin="0,4,0,0" />
+                        <Label Text="Actualizar estado del gasto" FontSize="12" FontAttributes="Bold" TextColor="#5C768D" />
+                        <Grid ColumnDefinitions="*, *, *" ColumnSpacing="8">
+                            <Button Grid.Column="0"
+                                    Text="Pendiente"
+                                    Clicked="OnMarcarPendienteClicked"
+                                    BackgroundColor="#FEF3C7"
+                                    TextColor="#B45309"
+                                    BorderColor="Transparent"
+                                    BorderWidth="0"
+                                    FontSize="12"
+                                    FontAttributes="Bold"
+                                    HeightRequest="40"
+                                    CornerRadius="10"
+                                    Padding="0" />
+                            <Button Grid.Column="1"
+                                    Text="Aprobar"
+                                    Clicked="OnMarcarAprobadoClicked"
+                                    BackgroundColor="#E8F8F0"
+                                    TextColor="#1E8E53"
+                                    BorderColor="Transparent"
+                                    BorderWidth="0"
+                                    FontSize="12"
+                                    FontAttributes="Bold"
+                                    HeightRequest="40"
+                                    CornerRadius="10"
+                                    Padding="0" />
+                            <Button Grid.Column="2"
+                                    Text="Rechazar"
+                                    Clicked="OnMarcarRechazadoClicked"
+                                    BackgroundColor="#FEE2E2"
+                                    TextColor="#991B1B"
+                                    BorderColor="Transparent"
+                                    BorderWidth="0"
+                                    FontSize="12"
+                                    FontAttributes="Bold"
+                                    HeightRequest="40"
+                                    CornerRadius="10"
+                                    Padding="0" />
+                        </Grid>
+
+                    </VerticalStackLayout>
+                </Border>
+
+                <!-- ESTADO VACÍO / NO ENCONTRADO -->
+                <Border x:Name="BorderNoEncontrado"
+                        IsVisible="False"
+                        BackgroundColor="#FFFFFF"
+                        Stroke="Transparent"
+                        StrokeThickness="0"
+                        StrokeShape="RoundRectangle 16"
+                        Padding="24,28">
+                    <VerticalStackLayout Spacing="12" HorizontalOptions="Center">
+                        <Border BackgroundColor="#F3F8FC"
+                                Stroke="Transparent"
+                                StrokeThickness="0"
+                                StrokeShape="RoundRectangle 28"
+                                WidthRequest="56"
+                                HeightRequest="56"
+                                HorizontalOptions="Center">
+                            <Label Text="❓"
+                                   FontSize="24"
+                                   HorizontalOptions="Center"
+                                   VerticalOptions="Center" />
+                        </Border>
+                        <Label Text="Gasto no encontrado"
+                               TextColor="#15345B"
+                               FontSize="15"
+                               FontAttributes="Bold"
+                               HorizontalTextAlignment="Center" />
+                    </VerticalStackLayout>
+                </Border>
+
+            </VerticalStackLayout>
+        </ScrollView>
+
+    </Grid>
+</ContentPage>

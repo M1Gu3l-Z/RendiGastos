@@ -1,0 +1,152 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<ContentPage xmlns="http://schemas.microsoft.com/dotnet/2021/maui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2009/xaml"
+             x:Class="RendiGastos.Vistas.Autenticacion.RecuperarPassword"
+             Title="Recuperar Contraseña"
+             Shell.FlyoutBehavior="Disabled"
+             Shell.TabBarIsVisible="False"
+             Shell.NavBarIsVisible="False"
+             SafeAreaEdges="All">
+
+    <ContentPage.Background>
+        <RadialGradientBrush Center="0.5,0.35" Radius="0.85">
+            <GradientStop Color="#FFFFFF" Offset="0.0" />
+            <GradientStop Color="#EAF5FB" Offset="0.5" />
+            <GradientStop Color="#D2ECF7" Offset="1.0" />
+        </RadialGradientBrush>
+    </ContentPage.Background>
+
+    <ContentPage.Resources>
+        <Style x:Key="CampoBorde" TargetType="Border">
+            <Setter Property="BackgroundColor" Value="#F5FAFD" />
+            <Setter Property="Stroke" Value="Transparent" />
+            <Setter Property="StrokeThickness" Value="0" />
+            <Setter Property="StrokeShape" Value="RoundRectangle 16" />
+            <Setter Property="Padding" Value="16,0" />
+            <Setter Property="Margin" Value="0,0,0,12" />
+        </Style>
+        <Style x:Key="CampoEntry" TargetType="Entry">
+            <Setter Property="HeightRequest" Value="48" />
+            <Setter Property="FontSize" Value="14" />
+            <Setter Property="TextColor" Value="#1E3A47" />
+            <Setter Property="PlaceholderColor" Value="#9CB1BC" />
+            <Setter Property="VerticalOptions" Value="Center" />
+            <Setter Property="BackgroundColor" Value="Transparent" />
+        </Style>
+    </ContentPage.Resources>
+
+    <Grid RowDefinitions="Auto,*">
+        <Path Grid.RowSpan="2"
+              Fill="#20B9DEEF"
+              Aspect="Fill"
+              HeightRequest="100"
+              VerticalOptions="End"
+              InputTransparent="True"
+              Data="M0,96L60,112C120,128,240,160,360,154.7C480,149,600,107,720,106.7C840,107,960,149,1080,154.7C1200,160,1320,128,1380,112L1440,96L1440,240L1380,240C1320,240,1200,240,1080,240C960,240,840,240,720,240C600,240,480,240,360,240C240,240,120,240,60,240L0,240Z" />
+
+        <Grid Grid.Row="0"
+              ColumnDefinitions="Auto,*"
+              ColumnSpacing="12"
+              Padding="20,14,20,12">
+            <Border BackgroundColor="#1995C9"
+                    Stroke="Transparent"
+                    StrokeThickness="0"
+                    StrokeShape="RoundRectangle 12"
+                    WidthRequest="42"
+                    HeightRequest="42"
+                    VerticalOptions="Center">
+                <Label Text="RG"
+                       TextColor="#FFFFFF"
+                       FontSize="17"
+                       FontAttributes="Bold"
+                       HorizontalOptions="Center"
+                       VerticalOptions="Center" />
+            </Border>
+
+            <VerticalStackLayout Grid.Column="1" VerticalOptions="Center" Spacing="1">
+                <Label Text="RECUPERACIÓN"
+                       FontSize="15"
+                       FontAttributes="Bold"
+                       TextColor="#173847"
+                       CharacterSpacing="0.8"
+                       LineBreakMode="TailTruncation" />
+                <Label Text="INTAI S.A.C." FontSize="11" TextColor="#6B8290" />
+            </VerticalStackLayout>
+        </Grid>
+
+        <ScrollView Grid.Row="1" VerticalScrollBarVisibility="Never">
+
+            <!-- Tarjeta del formulario (es el elemento que se anima) -->
+            <Border x:Name="ContenedorRecuperar"
+                    HorizontalOptions="Fill"
+                    VerticalOptions="Start"
+                    MaximumWidthRequest="500"
+                    Margin="20,8,20,24"
+                    Padding="22,24,22,22"
+                    BackgroundColor="#FFFFFF"
+                    Stroke="Transparent"
+                    StrokeThickness="0"
+                    StrokeShape="RoundRectangle 24">
+
+                <VerticalStackLayout Spacing="0">
+
+                    <Label Text="¿Olvidaste tu contraseña?"
+                           FontSize="24"
+                           FontAttributes="Bold"
+                           TextColor="#123342"
+                           HorizontalTextAlignment="Center" />
+
+                    <Label Text="Ingresa tu correo institucional registrado para enviarte las instrucciones de restablecimiento."
+                           FontSize="13"
+                           TextColor="#6B8290"
+                           HorizontalTextAlignment="Center"
+                           Margin="0,8,0,22" />
+
+                    <Border x:Name="ErrorBorder"
+                            IsVisible="False"
+                            BackgroundColor="#FEE2E2"
+                            Stroke="Transparent"
+                            StrokeThickness="0"
+                            StrokeShape="RoundRectangle 12"
+                            Padding="12,8"
+                            Margin="0,0,0,12">
+                        <Label x:Name="LblError"
+                               TextColor="#991B1B"
+                               FontSize="12"
+                               HorizontalTextAlignment="Center" />
+                    </Border>
+
+                    <Border Style="{StaticResource CampoBorde}" Margin="0,0,0,18">
+                        <Entry x:Name="TxtEmailRecuperar"
+                               Style="{StaticResource CampoEntry}"
+                               Placeholder="correo@intai.pe"
+                               Keyboard="Email"
+                               ReturnType="Send"
+                               Completed="OnEmailCompleted" />
+                    </Border>
+
+                    <Button Text="Enviar enlace de recuperación"
+                            Clicked="OnEnviarClicked"
+                            BackgroundColor="#1995C9"
+                            TextColor="#FFFFFF"
+                            BorderWidth="0"
+                            FontAttributes="Bold"
+                            FontSize="15"
+                            HeightRequest="48"
+                            CornerRadius="14" />
+
+                    <Button Text="Regresar al inicio de sesión"
+                            Clicked="OnVolverLoginClicked"
+                            BackgroundColor="Transparent"
+                            BorderWidth="0"
+                            TextColor="#1995C9"
+                            FontAttributes="Bold"
+                            FontSize="13"
+                            HeightRequest="38"
+                            Margin="0,12,0,0" />
+
+                </VerticalStackLayout>
+            </Border>
+        </ScrollView>
+    </Grid>
+</ContentPage>

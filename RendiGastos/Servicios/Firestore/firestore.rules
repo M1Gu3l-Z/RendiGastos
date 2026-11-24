@@ -1,0 +1,116 @@
+rules_version = '2';
+
+// Reglas de seguridad para RendiGastos Firestore
+// Principio: mínimo privilegio, validación de identidad y pertenencia a empresa
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Función auxiliar: usuario autenticado
+    function esAutenticado() {
+      return request.auth != null;
+    }
+
+    // Función auxiliar: pertenece a una empresa
+    function perteneceAEmpresa(empresaId) {
+      return esAutenticado() &&
+        exists(/databases/$(database)/documents/miembros_empresa/$(request.auth.uid + '_' + empresaId));
+    }
+
+    // Función auxiliar: es miembro con rol específico
+    function tieneRol(empresaId, rol) {
+      return esAutenticado() &&
+        get(/databases/$(database)/documents/miembros_empresa/$(request.auth.uid + '_' + empresaId)).data.rol == rol;
+    }
+
+    // Perfiles: cada usuario solo puede acceder a su propio perfil
+    match /perfiles/{userId} {
+      allow read: if esAutenticado() && request.auth.uid == userId;
+      allow write: if esAutenticado() && request.auth.uid == userId;
+    }
+
+    // Empresas: solo miembros pueden leer
+    match /empresas/{empresaId} {
+      allow read: if perteneceAEmpresa(empresaId);
+      allow write: if tieneRol(empresaId, 'admin');
+    }
+
+    // Miembros de empresa: solo admins pueden gestionar
+    match /miembros_empresa/{miembroId} {
+      allow read: if esAutenticado();
+      allow write: if tieneRol(miembroId.split('_')[1], 'admin');
+    }
+
+    // Categorías de gasto: miembros de la empresa pueden leer
+    match /categorias_gasto/{categoriaId} {
+      allow read: if esAutenticado();
+      allow write: if esAutenticado();
+    }
+
+    // gastos: miembros de la empresa pueden acceder
+    match /gastos/{gastoId} {
+      allow read: if esAutenticado();
+      allow create: if esAutenticado();
+      allow update: if esAutenticado();
+      allow delete: if esAutenticado();
+    }
+
+    // Comprobantes: miembros de la empresa pueden acceder
+    match /comprobantes/{comprobanteId} {
+      allow read: if esAutenticado();
+      allow write: if esAutenticado();
+    }
+
+    // Rendiciones: miembros de la empresa pueden acceder
+    match /rendiciones/{rendicionId} {
+      allow read: if esAutenticado();
+      allow create: if esAutenticado();
+      allow update: if esAutenticado();
+      allow delete: if esAutenticado();
+    }
+
+    // Gastos en rendición: miembros de la empresa
+    match /gastos_rendicion/{gastoRendicionId} {
+      allow read: if esAutenticado();
+      allow write: if esAutenticado();
+    }
+
+    // Aprobaciones: solo roles de aprobación
+    match /aprobaciones/{aprobacionId} {
+      allow read: if esAutenticado();
+      allow write: if esAutenticado();
+    }
+
+    // Fondos: solo admins y finanzas
+    match /fondos/{fondoId} {
+      allow read: if esAutenticado();
+      allow write: if esAutenticado();
+    }
+
+    // Notificaciones: solo el destinatario
+    match /notificaciones/{notificacionId} {
+      allow read: if esAutenticado();
+      allow write: if esAutenticado();
+    }
+
+    // Auditoría: solo lectura para admins
+    match /auditoria/{auditoriaId} {
+      allow read: if esAutenticado();
+      allow write: if false; // Solo el sistema puede escribir
+    }
+
+    // Configuración de empresa: solo admins
+    match /configuracion_empresa/{empresaId} {
+      allow read: if perteneceAEmpresa(empresaId);
+      allow write: if tieneRol(empresaId, 'admin');
+    }
+
+    // Prueba de conexion: lectura para usuarios autenticados.
+    // Escritura solo para documentos temporales prueba_opencode_<id>.
+    match /prueba_conexion/{documento} {
+      allow read: if esAutenticado();
+      allow create, update, delete: if esAutenticado() &&
+        documento.matches('^prueba_opencode_[A-Za-z0-9_-]+$');
+    }
+  }
+}

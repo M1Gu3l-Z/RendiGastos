@@ -1,0 +1,271 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<ContentPage xmlns="http://schemas.microsoft.com/dotnet/2021/maui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2009/xaml"
+             x:Class="RendiGastos.Vistas.MenuLateral.Ajustes.Configuracion"
+             Title="Configuración"
+             BackgroundColor="#F4F7FB">
+
+    <ScrollView VerticalScrollBarVisibility="Never">
+        <VerticalStackLayout Spacing="0" Padding="0,0,0,32">
+
+            <!-- Cabecera corporativa con regreso -->
+            <Border Stroke="Transparent"
+                    StrokeThickness="0"
+                    StrokeShape="RoundRectangle 0,0,26,26"
+                    Padding="18,44,18,24"
+                    Margin="0,0,0,18">
+                <Border.Background>
+                    <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                        <GradientStop Color="#124B63" Offset="0.0" />
+                        <GradientStop Color="#1686A3" Offset="1.0" />
+                    </LinearGradientBrush>
+                </Border.Background>
+
+                <Grid ColumnDefinitions="Auto,*" ColumnSpacing="14">
+                    <Border Grid.Column="0"
+                            BackgroundColor="#26FFFFFF"
+                            Stroke="#35FFFFFF"
+                            StrokeThickness="1"
+                            StrokeShape="RoundRectangle 14"
+                            WidthRequest="44"
+                            HeightRequest="44"
+                            VerticalOptions="Center">
+                        <Border.GestureRecognizers>
+                            <TapGestureRecognizer Tapped="OnRegresarInicioTapped" />
+                        </Border.GestureRecognizers>
+                        <Label Text="←"
+                               TextColor="#FFFFFF"
+                               FontSize="20"
+                               FontAttributes="Bold"
+                               HorizontalOptions="Center"
+                               VerticalOptions="Center" />
+                    </Border>
+
+                    <VerticalStackLayout Grid.Column="1" VerticalOptions="Center" Spacing="2">
+                        <Label Text="Configuración"
+                               FontSize="22"
+                               FontAttributes="Bold"
+                               TextColor="#FFFFFF" />
+                        <Label Text="Gestiona tu cuenta y acceso en RendiGastos"
+                               FontSize="12"
+                               TextColor="#D1EAFA" />
+                    </VerticalStackLayout>
+                </Grid>
+            </Border>
+
+            <!-- Contenido principal -->
+            <VerticalStackLayout Padding="18,0,18,0" Spacing="16">
+
+                <!-- Grupo: Cuenta -->
+                <VerticalStackLayout Spacing="8">
+                    <Label Text="CUENTA"
+                           FontSize="10.5"
+                           FontAttributes="Bold"
+                           CharacterSpacing="1.4"
+                           TextColor="#6B8290"
+                           Margin="4,0,0,0" />
+
+                    <Border BackgroundColor="#FFFFFF"
+                            Stroke="#E2E8F0"
+                            StrokeThickness="1"
+                            StrokeShape="RoundRectangle 18"
+                            Padding="0">
+                        <VerticalStackLayout Spacing="0">
+
+                            <!-- 1. Mi perfil -->
+                            <Grid ColumnDefinitions="Auto,*,Auto"
+                                  ColumnSpacing="14"
+                                  Padding="16,15">
+                                <Grid.GestureRecognizers>
+                                    <TapGestureRecognizer Tapped="OnPerfilTapped" />
+                                </Grid.GestureRecognizers>
+                                <Border Grid.Column="0"
+                                        BackgroundColor="#EAF5FB"
+                                        Stroke="Transparent"
+                                        StrokeThickness="0"
+                                        StrokeShape="RoundRectangle 12"
+                                        WidthRequest="40"
+                                        HeightRequest="40"
+                                        VerticalOptions="Center">
+                                    <Label Text="👤"
+                                           FontSize="17"
+                                           HorizontalOptions="Center"
+                                           VerticalOptions="Center" />
+                                </Border>
+                                <VerticalStackLayout Grid.Column="1" VerticalOptions="Center" Spacing="2">
+                                    <Label Text="Mi perfil"
+                                           FontSize="15"
+                                           FontAttributes="Bold"
+                                           TextColor="#124B63" />
+                                    <Label Text="Consultar y actualizar mis datos personales"
+                                           FontSize="12"
+                                           TextColor="#6B8290" />
+                                </VerticalStackLayout>
+                                <Label Grid.Column="2"
+                                       Text="›"
+                                       FontSize="20"
+                                       FontAttributes="Bold"
+                                       TextColor="#1686A3"
+                                       VerticalOptions="Center"
+                                       Margin="0,0,2,0" />
+                            </Grid>
+
+                            <BoxView HeightRequest="1"
+                                     Color="#EEF2F6"
+                                     Margin="70,0,16,0" />
+
+                            <!-- 2. Cambiar contraseña -->
+                            <Grid ColumnDefinitions="Auto,*,Auto"
+                                  ColumnSpacing="14"
+                                  Padding="16,15">
+                                <Grid.GestureRecognizers>
+                                    <TapGestureRecognizer Tapped="OnCambiarContrasenaTapped" />
+                                </Grid.GestureRecognizers>
+                                <Border Grid.Column="0"
+                                        BackgroundColor="#EAF5FB"
+                                        Stroke="Transparent"
+                                        StrokeThickness="0"
+                                        StrokeShape="RoundRectangle 12"
+                                        WidthRequest="40"
+                                        HeightRequest="40"
+                                        VerticalOptions="Center">
+                                    <Label Text="🔒"
+                                           FontSize="17"
+                                           HorizontalOptions="Center"
+                                           VerticalOptions="Center" />
+                                </Border>
+                                <VerticalStackLayout Grid.Column="1" VerticalOptions="Center" Spacing="2">
+                                    <Label Text="Cambiar contraseña"
+                                           FontSize="15"
+                                           FontAttributes="Bold"
+                                           TextColor="#124B63" />
+                                    <Label Text="Actualizar la contraseña de mi cuenta"
+                                           FontSize="12"
+                                           TextColor="#6B8290" />
+                                </VerticalStackLayout>
+                                <Label Grid.Column="2"
+                                       Text="›"
+                                       FontSize="20"
+                                       FontAttributes="Bold"
+                                       TextColor="#1686A3"
+                                       VerticalOptions="Center"
+                                       Margin="0,0,2,0" />
+                            </Grid>
+
+                        </VerticalStackLayout>
+                    </Border>
+                </VerticalStackLayout>
+
+                <!-- Grupo: Aplicación -->
+                <VerticalStackLayout Spacing="8">
+                    <Label Text="APLICACIÓN"
+                           FontSize="10.5"
+                           FontAttributes="Bold"
+                           CharacterSpacing="1.4"
+                           TextColor="#6B8290"
+                           Margin="4,0,0,0" />
+
+                    <!-- 3. Acerca de RendiGastos -->
+                    <Border BackgroundColor="#FFFFFF"
+                            Stroke="#E2E8F0"
+                            StrokeThickness="1"
+                            StrokeShape="RoundRectangle 18"
+                            Padding="16,15">
+                        <Border.GestureRecognizers>
+                            <TapGestureRecognizer Tapped="OnAcercaDeTapped" />
+                        </Border.GestureRecognizers>
+                        <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="14">
+                            <Border Grid.Column="0"
+                                    BackgroundColor="#EAF5FB"
+                                    Stroke="Transparent"
+                                    StrokeThickness="0"
+                                    StrokeShape="RoundRectangle 12"
+                                    WidthRequest="40"
+                                    HeightRequest="40"
+                                    VerticalOptions="Center">
+                                <Label Text="i"
+                                       FontSize="17"
+                                       FontAttributes="Bold"
+                                       TextColor="#124B63"
+                                       HorizontalOptions="Center"
+                                       VerticalOptions="Center" />
+                            </Border>
+                            <VerticalStackLayout Grid.Column="1" VerticalOptions="Center" Spacing="2">
+                                <Label Text="Acerca de RendiGastos"
+                                       FontSize="15"
+                                       FontAttributes="Bold"
+                                       TextColor="#124B63" />
+                                <Label Text="Información y versión de la aplicación"
+                                       FontSize="12"
+                                       TextColor="#6B8290" />
+                            </VerticalStackLayout>
+                            <Label Grid.Column="2"
+                                   Text="›"
+                                   FontSize="20"
+                                   FontAttributes="Bold"
+                                   TextColor="#1686A3"
+                                   VerticalOptions="Center"
+                                   Margin="0,0,2,0" />
+                        </Grid>
+                    </Border>
+                </VerticalStackLayout>
+
+                <!-- Grupo: Sesión -->
+                <VerticalStackLayout Spacing="8">
+                    <Label Text="SESIÓN"
+                           FontSize="10.5"
+                           FontAttributes="Bold"
+                           CharacterSpacing="1.4"
+                           TextColor="#6B8290"
+                           Margin="4,0,0,0" />
+
+                    <!-- 4. Cerrar sesión -->
+                    <Border BackgroundColor="#FFFFFF"
+                            Stroke="#FECACA"
+                            StrokeThickness="1"
+                            StrokeShape="RoundRectangle 18"
+                            Padding="16,15">
+                        <Border.GestureRecognizers>
+                            <TapGestureRecognizer Tapped="OnCerrarSesionTapped" />
+                        </Border.GestureRecognizers>
+                        <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="14">
+                            <Border Grid.Column="0"
+                                    BackgroundColor="#FEE2E2"
+                                    Stroke="Transparent"
+                                    StrokeThickness="0"
+                                    StrokeShape="RoundRectangle 12"
+                                    WidthRequest="40"
+                                    HeightRequest="40"
+                                    VerticalOptions="Center">
+                                <Label Text="↪"
+                                       FontSize="17"
+                                       FontAttributes="Bold"
+                                       TextColor="#991B1B"
+                                       HorizontalOptions="Center"
+                                       VerticalOptions="Center" />
+                            </Border>
+                            <VerticalStackLayout Grid.Column="1" VerticalOptions="Center" Spacing="2">
+                                <Label Text="Cerrar sesión"
+                                       FontSize="15"
+                                       FontAttributes="Bold"
+                                       TextColor="#991B1B" />
+                                <Label Text="Salir de mi cuenta en este dispositivo"
+                                       FontSize="12"
+                                       TextColor="#8C4A4A" />
+                            </VerticalStackLayout>
+                            <Label Grid.Column="2"
+                                   Text="›"
+                                   FontSize="20"
+                                   FontAttributes="Bold"
+                                   TextColor="#B91C1C"
+                                   VerticalOptions="Center"
+                                   Margin="0,0,2,0" />
+                        </Grid>
+                    </Border>
+                </VerticalStackLayout>
+
+            </VerticalStackLayout>
+
+        </VerticalStackLayout>
+    </ScrollView>
+</ContentPage>

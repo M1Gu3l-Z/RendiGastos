@@ -1,0 +1,114 @@
+<?xml version="1.0" encoding="UTF-8" ?>
+<Shell
+    x:Class="RendiGastos.AppShell"
+    xmlns="http://schemas.microsoft.com/dotnet/2021/maui"
+    xmlns:x="http://schemas.microsoft.com/winfx/2009/xaml"
+    xmlns:auth="clr-namespace:RendiGastos.Vistas.Autenticacion"
+    xmlns:access="clr-namespace:RendiGastos.Vistas.Access"
+    xmlns:rendiciones="clr-namespace:RendiGastos.Vistas.Rendiciones"
+    xmlns:menuLateral="clr-namespace:RendiGastos.Vistas.MenuLateral.Menu"
+xmlns:ajustes="clr-namespace:RendiGastos.Vistas.MenuLateral.Ajustes"
+    xmlns:gastos="clr-namespace:RendiGastos.Vistas.Gastos"
+    xmlns:scanit="clr-namespace:RendiGastos.Vistas.Scanit"
+    Title="RendiGastos"
+    BackgroundColor="#F4F7FB"
+    Shell.BackgroundColor="#F4F7FB"
+    FlyoutBackgroundColor="#F4F7FB"
+    FlyoutBehavior="Flyout"
+    FlyoutWidth="300">
+
+    <Shell.Resources>
+        <ResourceDictionary>
+            <!-- Estilo para la TabBar -->
+            <Style TargetType="TabBar">
+                <Setter Property="Shell.TabBarBackgroundColor" Value="#FFFFFF" />
+                <Setter Property="Shell.TabBarForegroundColor" Value="#1995C9" />
+                <Setter Property="Shell.TabBarTitleColor" Value="#1995C9" />
+                <Setter Property="Shell.TabBarUnselectedColor" Value="#9CB1BC" />
+            </Style>
+
+            <!-- Estilo para cada Tab -->
+            <Style TargetType="Tab">
+                <Setter Property="Shell.TabBarBackgroundColor" Value="#FFFFFF" />
+                <Setter Property="Shell.TabBarForegroundColor" Value="#1995C9" />
+                <Setter Property="Shell.TabBarTitleColor" Value="#1995C9" />
+                <Setter Property="Shell.TabBarUnselectedColor" Value="#9CB1BC" />
+            </Style>
+        </ResourceDictionary>
+    </Shell.Resources>
+
+    <Shell.FlyoutContent>
+        <menuLateral:MenuLateral />
+    </Shell.FlyoutContent>
+
+    <!-- Flujo de Autenticación -->
+    <ShellContent
+        Title="Login"
+        ContentTemplate="{DataTemplate auth:Login}"
+        Route="Login"
+        Shell.FlyoutBehavior="Disabled"
+        Shell.NavBarIsVisible="False"
+        Shell.TabBarIsVisible="False" />
+
+    <!-- Barra de Navegación Principal -->
+    <TabBar>
+        <!-- Inicio -->
+        <Tab Title="Inicio" Icon="inicio.png">
+            <ShellContent
+                Route="Inicio"
+                ContentTemplate="{DataTemplate access:Inicio}" />
+        </Tab>
+
+        <!-- Gastos -->
+        <Tab Title="Gastos" Icon="gastos.png">
+            <ShellContent
+                Route="Gastos"
+                ContentTemplate="{DataTemplate gastos:Gastos}" />
+        </Tab>
+
+        <!-- Scanit (acción central destacada) -->
+        <Tab Title="Scanit" Icon="camara.png">
+            <ShellContent
+                Route="Scanit"
+                ContentTemplate="{DataTemplate scanit:Scanit}" />
+        </Tab>
+
+        <!-- Rendiciones -->
+        <Tab Title="Rendiciones" Icon="documento.png">
+            <ShellContent
+                Route="Rendiciones"
+                ContentTemplate="{DataTemplate rendiciones:Rendiciones}" />
+        </Tab>
+
+        <!-- Menú -->
+        <Tab Title="Menú" Icon="menu.png">
+            <ShellContent
+                Route="Menu"
+                Shell.NavBarIsVisible="False">
+                <ShellContent.ContentTemplate>
+                    <DataTemplate>
+                        <ContentPage Title="Menú"
+                                     Shell.NavBarIsVisible="False"
+                                     BackgroundColor="#F4F7FB" />
+                    </DataTemplate>
+                </ShellContent.ContentTemplate>
+            </ShellContent>
+        </Tab>
+    </TabBar>
+
+    <!-- Rutas del menú lateral (sin pestaña en TabBar) -->
+    <ShellContent
+        Title="Configuración"
+        Route="Configuracion"
+        ContentTemplate="{DataTemplate ajustes:Configuracion}"
+        Shell.NavBarIsVisible="False"
+        Shell.TabBarIsVisible="False" />
+
+    <ShellContent
+        Title="Acerca de RendiGastos"
+        Route="AcercaDeRendiGastos"
+        ContentTemplate="{DataTemplate ajustes:AcercaDeRendiGastos}"
+        Shell.NavBarIsVisible="False"
+        Shell.TabBarIsVisible="False" />
+
+</Shell>

@@ -1,0 +1,107 @@
+# ==============================================================================
+# .gitignore — RendiGastos (.NET MAUI 10 — INTAI S.A.C.)
+# ==============================================================================
+
+# --- Compilación .NET / MAUI / Visual Studio 2026 ---
+[Bb]in/
+[Oo]bj/
+.vs/
+.vscode/
+.idea/
+*.user
+*.userosscache
+*.suo
+*.sln.docstates
+*.DotSettings.user
+*.swp
+*.swo
+*.tmp
+*.bak
+*.log
+TestResults/
+[Bb]uild/
+[Pp]ackages/
+project.lock.json
+project.fragment.lock.json
+artifacts/
+
+# --- Bases de datos SQLite locales, auxiliares y respaldos de migración ---
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.db3
+*.db3-wal
+*.db3-shm
+*.db3-journal
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.sqlite3-journal
+backups_migraciones/
+backups_fase1/
+
+# --- Comprobantes reales e imágenes temporales de Scanit / OCR ---
+comprobantes/
+scanit_captures/
+scanit_mlkit_pages/
+scanit_preprocessed/
+
+# --- Certificados, keystores, firmas de publicación y secretos ---
+*.keystore
+*.jks
+*.pfx
+*.p12
+*.cer
+*.crt
+*.key
+*.pem
+*.mobileprovision
+*.snk
+*.secrets.json
+secrets.json
+.env
+.env.*
+appsettings.Development.json
+appsettings.Local.json
+local.properties
+google-services.json
+GoogleService-Info.plist
+*firebase-adminsdk*.json
+*service-account*.json
+# Descomentar la siguiente línea si en el futuro se externaliza la clave Firebase:
+# RendiGastos/Configuracion/FirebaseConfig.Local.cs
+
+# --- Artefactos de publicación Android / Windows / iOS ---
+*.apk
+*.aab
+*.msix
+*.msixbundle
+*.msixupload
+*.appx
+*.appxbundle
+*.appxupload
+*.appxsym
+*.ipa
+*.dSYM.zip
+*.dSYM
+
+# --- Respaldos locales, auditorías y archivos comprimidos ---
+RendiGastos_backup*/
+RendiGastos_auditoria*/
+*_backups_fases/
+*.zip
+*.7z
+*.rar
+
+# --- Archivos temporales de sistema operativo ---
+Thumbs.db
+ehthumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+.DS_Store
+._*

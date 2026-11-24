@@ -1,0 +1,200 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<ContentPage xmlns="http://schemas.microsoft.com/dotnet/2021/maui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2009/xaml"
+             x:Class="RendiGastos.Vistas.MenuLateral.Ajustes.AcercaDeRendiGastos"
+             Title="Acerca de RendiGastos"
+             BackgroundColor="#F4F7FB">
+
+    <ScrollView VerticalScrollBarVisibility="Never">
+        <VerticalStackLayout Spacing="0" Padding="0,0,0,28">
+
+            <!-- Cabecera corporativa con regreso -->
+            <Border Stroke="Transparent"
+                    StrokeThickness="0"
+                    StrokeShape="RoundRectangle 0,0,26,26"
+                    Padding="18,44,18,22"
+                    Margin="0,0,0,12">
+                <Border.Background>
+                    <LinearGradientBrush StartPoint="0,0" EndPoint="1,1">
+                        <GradientStop Color="#1A5276" Offset="0.0" />
+                        <GradientStop Color="#1995C9" Offset="1.0" />
+                    </LinearGradientBrush>
+                </Border.Background>
+                <Border.Shadow>
+                    <Shadow Brush="#1995C9" Opacity="0.25" Offset="0,6" Radius="14" />
+                </Border.Shadow>
+
+                <Grid ColumnDefinitions="Auto,Auto,*" ColumnSpacing="12">
+                    <Border Grid.Column="0"
+                            BackgroundColor="#26FFFFFF"
+                            Stroke="#35FFFFFF"
+                            StrokeThickness="1"
+                            StrokeShape="RoundRectangle 14"
+                            WidthRequest="44"
+                            HeightRequest="44"
+                            VerticalOptions="Center">
+                        <Border.GestureRecognizers>
+                            <TapGestureRecognizer Tapped="OnRegresarTapped" />
+                        </Border.GestureRecognizers>
+                        <Label Text="←"
+                               TextColor="#FFFFFF"
+                               FontSize="20"
+                               FontAttributes="Bold"
+                               HorizontalOptions="Center"
+                               VerticalOptions="Center" />
+                    </Border>
+
+                    <Border Grid.Column="1"
+                            BackgroundColor="#28FFFFFF"
+                            Stroke="#35FFFFFF"
+                            StrokeThickness="1"
+                            StrokeShape="RoundRectangle 16"
+                            WidthRequest="50"
+                            HeightRequest="50"
+                            VerticalOptions="Center">
+                        <Label Text="RG"
+                               TextColor="#FFFFFF"
+                               FontSize="19"
+                               FontAttributes="Bold"
+                               HorizontalOptions="Center"
+                               VerticalOptions="Center" />
+                    </Border>
+
+                    <VerticalStackLayout Grid.Column="2" VerticalOptions="Center" Spacing="2">
+                        <Label Text="RendiGastos"
+                               FontSize="22"
+                               FontAttributes="Bold"
+                               TextColor="#FFFFFF" />
+                        <Label Text="INTAI S.A.C."
+                               FontSize="12"
+                               FontAttributes="Bold"
+                               CharacterSpacing="0.9"
+                               TextColor="#D1EAFA" />
+                        <Border BackgroundColor="#22FFFFFF"
+                                Stroke="Transparent"
+                                StrokeShape="RoundRectangle 8"
+                                Padding="8,2"
+                                HorizontalOptions="Start"
+                                Margin="0,4,0,0">
+                            <Label x:Name="LblVersion"
+                                   Text="Versión"
+                                   FontSize="11"
+                                   FontAttributes="Bold"
+                                   TextColor="#FFFFFF" />
+                        </Border>
+                    </VerticalStackLayout>
+                </Grid>
+            </Border>
+
+            <VerticalStackLayout Spacing="12" Padding="18,0,18,0">
+
+            <!-- Descripción -->
+            <Border BackgroundColor="#FFFFFF" Stroke="#E2E8F0" StrokeThickness="1"
+                    StrokeShape="RoundRectangle 18" Padding="18,16">
+                <Border.Shadow>
+                    <Shadow Brush="#1A5276" Opacity="0.04" Offset="0,3" Radius="8" />
+                </Border.Shadow>
+                <VerticalStackLayout Spacing="6">
+                    <Label Text="DESCRIPCIÓN DE LA APLICACIÓN" FontSize="10" FontAttributes="Bold"
+                           CharacterSpacing="1.2" TextColor="#1995C9" />
+                    <Label Text="RendiGastos es la aplicación oficial de gestión de gastos y rendiciones de INTAI S.A.C. Permite registrar comprobantes, administrar rendiciones y digitalizar boletas o facturas mediante reconocimiento óptico OCR con Scanit."
+                           FontSize="13.5" TextColor="#173847" LineHeight="1.25" LineBreakMode="WordWrap" />
+                </VerticalStackLayout>
+            </Border>
+
+            <!-- Ficha técnica: Versión y Copyright en 2 columnas -->
+            <Grid ColumnDefinitions="*,*" ColumnSpacing="12">
+                <Border Grid.Column="0" BackgroundColor="#FFFFFF" Stroke="#E2E8F0" StrokeThickness="1"
+                        StrokeShape="RoundRectangle 18" Padding="16,14">
+                    <Border.Shadow>
+                        <Shadow Brush="#1A5276" Opacity="0.04" Offset="0,3" Radius="8" />
+                    </Border.Shadow>
+                    <VerticalStackLayout Spacing="4">
+                        <Label Text="VERSIÓN" FontSize="10" FontAttributes="Bold"
+                               CharacterSpacing="1.2" TextColor="#6B8290" />
+                        <Label x:Name="LblVersionValor" Text="Consultando..." FontSize="15"
+                               FontAttributes="Bold" TextColor="#1A5276" />
+                    </VerticalStackLayout>
+                </Border>
+
+                <Border Grid.Column="1" BackgroundColor="#FFFFFF" Stroke="#E2E8F0" StrokeThickness="1"
+                        StrokeShape="RoundRectangle 18" Padding="16,14">
+                    <Border.Shadow>
+                        <Shadow Brush="#1A5276" Opacity="0.04" Offset="0,3" Radius="8" />
+                    </Border.Shadow>
+                    <VerticalStackLayout Spacing="4">
+                        <Label Text="ORGANIZACIÓN" FontSize="10" FontAttributes="Bold"
+                               CharacterSpacing="1.2" TextColor="#6B8290" />
+                        <Label Text="INTAI S.A.C." FontSize="15"
+                               FontAttributes="Bold" TextColor="#173847" />
+                    </VerticalStackLayout>
+                </Border>
+            </Grid>
+
+            <!-- Términos y condiciones -->
+            <Border IsVisible="False"
+                    BackgroundColor="#FFFFFF" Stroke="#E2E8F0" StrokeThickness="1"
+                    StrokeShape="RoundRectangle 18" Padding="18,16">
+                <Border.Shadow>
+                    <Shadow Brush="#1A5276" Opacity="0.04" Offset="0,3" Radius="8" />
+                </Border.Shadow>
+                <VerticalStackLayout Spacing="4">
+                    <Grid ColumnDefinitions="*,Auto">
+                        <Label Grid.Column="0" Text="TÉRMINOS Y CONDICIONES" FontSize="10" FontAttributes="Bold"
+                               CharacterSpacing="1.2" TextColor="#6B8290" VerticalOptions="Center" />
+                        <Border Grid.Column="1" BackgroundColor="#F1F5F9" StrokeThickness="0"
+                                StrokeShape="RoundRectangle 6" Padding="6,2">
+                            <Label Text="Pendiente" FontSize="9" FontAttributes="Bold" TextColor="#64748B" />
+                        </Border>
+                    </Grid>
+                    <Label Text="No hay un documento de términos y condiciones registrado en el proyecto."
+                           FontSize="13.5" TextColor="#475569" />
+                </VerticalStackLayout>
+            </Border>
+
+            <!-- Política de privacidad -->
+            <Border IsVisible="False"
+                    BackgroundColor="#FFFFFF" Stroke="#E2E8F0" StrokeThickness="1"
+                    StrokeShape="RoundRectangle 18" Padding="18,16">
+                <Border.Shadow>
+                    <Shadow Brush="#1A5276" Opacity="0.04" Offset="0,3" Radius="8" />
+                </Border.Shadow>
+                <VerticalStackLayout Spacing="4">
+                    <Grid ColumnDefinitions="*,Auto">
+                        <Label Grid.Column="0" Text="POLÍTICA DE PRIVACIDAD" FontSize="10" FontAttributes="Bold"
+                               CharacterSpacing="1.2" TextColor="#6B8290" VerticalOptions="Center" />
+                        <Border Grid.Column="1" BackgroundColor="#F1F5F9" StrokeThickness="0"
+                                StrokeShape="RoundRectangle 6" Padding="6,2">
+                            <Label Text="Pendiente" FontSize="9" FontAttributes="Bold" TextColor="#64748B" />
+                        </Border>
+                    </Grid>
+                    <Label Text="No hay un documento de política de privacidad registrado en el proyecto."
+                           FontSize="13.5" TextColor="#475569" />
+                </VerticalStackLayout>
+            </Border>
+
+            <!-- Información de soporte -->
+            <Border BackgroundColor="#FFFFFF" Stroke="#E2E8F0" StrokeThickness="1"
+                    StrokeShape="RoundRectangle 18" Padding="18,16">
+                <Border.Shadow>
+                    <Shadow Brush="#1A5276" Opacity="0.04" Offset="0,3" Radius="8" />
+                </Border.Shadow>
+                <VerticalStackLayout Spacing="4">
+                    <Label Text="SOPORTE TÉCNICO" FontSize="10" FontAttributes="Bold"
+                           CharacterSpacing="1.2" TextColor="#6B8290" />
+                    <Label Text="Los canales oficiales de asistencia corporativa (correo, teléfono y horario de atención) se añadirán cuando estén disponibles."
+                           FontSize="13.5" TextColor="#475569" />
+                </VerticalStackLayout>
+            </Border>
+
+            <Label Text="© INTAI S.A.C. Todos los derechos reservados."
+                   FontSize="11"
+                   TextColor="#9CB1BC"
+                   HorizontalTextAlignment="Center"
+                   Margin="0,6,0,0" />
+
+            </VerticalStackLayout>
+
+        </VerticalStackLayout>
+    </ScrollView>
+</ContentPage>
