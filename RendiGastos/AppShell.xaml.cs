@@ -23,6 +23,7 @@ public partial class AppShell : Shell
         Routing.RegisterRoute(Rutas.Registro, typeof(Registro));
         Routing.RegisterRoute(Rutas.RecuperarPassword, typeof(RecuperarPassword));
         Routing.RegisterRoute(Rutas.CrearRendicion, typeof(Vistas.Rendiciones.CrearRendicion));
+        Routing.RegisterRoute(Rutas.DetalleRendicion, typeof(Vistas.Rendiciones.DetalleRendicion));
         Routing.RegisterRoute(Rutas.CrearGasto, typeof(Vistas.Gastos.CrearGasto));
         Routing.RegisterRoute(Rutas.DetalleGasto, typeof(Vistas.Gastos.DetalleGasto));
 

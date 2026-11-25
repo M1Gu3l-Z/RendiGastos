@@ -123,6 +123,7 @@ namespace RendiGastos
             builder.Services.AddTransient<DetalleGasto>();
             builder.Services.AddTransient<Rendiciones>();
             builder.Services.AddTransient<CrearRendicion>();
+            builder.Services.AddTransient<DetalleRendicion>();
             builder.Services.AddTransient<Login>();
             builder.Services.AddTransient<Registro>();
             builder.Services.AddTransient<RecuperarPassword>();

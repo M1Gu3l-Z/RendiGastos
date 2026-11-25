@@ -888,11 +888,12 @@ public class GastoServicio : IGastoServicio
                         "El gasto no existe o no pertenece al usuario actual.");
                 }
 
-                // Validar estado real del gasto en SQLite (se permite eliminar en cualquier estado)
+                // Regla de integridad financiera (H-002): no permitir eliminar gastos con estado administrativo
                 if (string.Equals(gasto.Estado, "Aprobado", StringComparison.OrdinalIgnoreCase) ||
                     string.Equals(gasto.Estado, "Rechazado", StringComparison.OrdinalIgnoreCase))
                 {
-                    // Se permite eliminar incluso si está aprobado/rechazado
+                    throw new ReglaNegocioGastoException(
+                        $"No se puede eliminar un gasto en estado '{gasto.Estado}'.");
                 }
 
                 var relaciones = tran.Table<RendicionGasto>()
@@ -914,7 +915,6 @@ public class GastoServicio : IGastoServicio
                         "No se puede eliminar el gasto porque presenta relaciones inconsistentes entre Gasto.RendicionId y rendiciones_gastos.");
                 }
 
-                Rendicion? rendicionBorrador = null;
                 if (tieneCampo)
                 {
                     var rendicion = tran.Find<Rendicion>(gasto.RendicionId!);
@@ -924,29 +924,28 @@ public class GastoServicio : IGastoServicio
                             "No se puede eliminar el gasto porque la rendición asociada no existe o pertenece a otro usuario.");
                     }
 
-                    // Si la rendición está en borrador, liberar el gasto antes de eliminarlo
-                    if (string.Equals(rendicion.Estado, "Borrador", StringComparison.OrdinalIgnoreCase))
+                    // Solo se permite eliminar gastos asociados a una rendición en Borrador,
+                    // recalculando relaciones, cantidad y total atómicamente.
+                    if (!string.Equals(rendicion.Estado, "Borrador", StringComparison.OrdinalIgnoreCase))
                     {
-                        gasto.RendicionId = null;
-                        gasto.Estado = "Pendiente";
-                        tran.Update(gasto);
+                        var etiquetaEstado = string.Equals(rendicion.Estado, "Enviada", StringComparison.OrdinalIgnoreCase)
+                            ? "Pendiente de envío"
+                            : rendicion.Estado;
 
-                        // Eliminar la relación
-                        foreach (var rel in relaciones)
-                        {
-                            tran.Delete(rel);
-                        }
-
-                        RecalcularRendicionBorradorEnTransaccion(tran, rendicion, uid);
+                        throw new ReglaNegocioGastoException(
+                            $"No se puede eliminar un gasto asociado a una rendición en estado '{etiquetaEstado}'.");
                     }
-                    else
+
+                    gasto.RendicionId = null;
+                    gasto.Estado = "Pendiente";
+                    tran.Update(gasto);
+
+                    foreach (var rel in relaciones)
                     {
-                        // Para rendiciones no borrador, eliminar la relación y el gasto de todas formas
-                        foreach (var rel in relaciones)
-                        {
-                            tran.Delete(rel);
-                        }
+                        tran.Delete(rel);
                     }
+
+                    RecalcularRendicionBorradorEnTransaccion(tran, rendicion, uid);
                 }
                 else
                 {

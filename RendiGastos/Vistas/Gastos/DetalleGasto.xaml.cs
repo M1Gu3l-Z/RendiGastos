@@ -3,6 +3,7 @@ using Microsoft.Maui.ApplicationModel;
 using RendiGastos.Modelos.Gastos;
 using RendiGastos.Servicios.Autenticacion;
 using RendiGastos.Servicios.Gastos;
+using RendiGastos.Servicios.Rendiciones;
 
 namespace RendiGastos.Vistas.Gastos;
 
@@ -113,6 +114,7 @@ public partial class DetalleGasto : ContentPage
         _gastoActual = null;
         _gastoActualGeneracion = 0;
         _gastoActualUid = null;
+        BtnEliminar.IsVisible = false;
         CardPrincipal.IsVisible = false;
         CardDetalles.IsVisible = false;
         BorderNoEncontrado.IsVisible = mostrarNoEncontrado;
@@ -183,7 +185,9 @@ public partial class DetalleGasto : ContentPage
             _gastoActualGeneracion = generacion;
             _gastoActualUid = uid;
 
-            string simbolo = !string.IsNullOrWhiteSpace(gasto.SimboloMoneda) ? gasto.SimboloMoneda : "S/";
+            string simbolo = string.Equals(gasto.Moneda, "USD", StringComparison.OrdinalIgnoreCase)
+                ? "$"
+                : (!string.IsNullOrWhiteSpace(gasto.SimboloMoneda) ? gasto.SimboloMoneda : "S/");
             LblSimboloMoneda.Text = simbolo;
             LblMonto.Text = gasto.Monto.ToString("N2");
             LblEstado.Text = gasto.Estado;
@@ -213,6 +217,32 @@ public partial class DetalleGasto : ContentPage
             LblSubtotal.Text = $"{simbolo} {subtotal:N2}";
             LblIgv.Text = $"{simbolo} {igv:N2}";
 
+            bool puedeEliminar = !string.Equals(gasto.Estado, "Aprobado", StringComparison.OrdinalIgnoreCase) &&
+                                 !string.Equals(gasto.Estado, "Rechazado", StringComparison.OrdinalIgnoreCase);
+
+            if (puedeEliminar && !string.IsNullOrWhiteSpace(gasto.RendicionId))
+            {
+                var rendicionServicio = Handler?.MauiContext?.Services.GetService<IRendicionServicio>()
+                                        ?? IPlatformApplication.Current?.Services?.GetService<IRendicionServicio>();
+                if (rendicionServicio is not null)
+                {
+                    var rendicionAsociada = await rendicionServicio.ObtenerRendicionPorIdAsync(gasto.RendicionId);
+                    if (solicitudId != Volatile.Read(ref _solicitudCargaId) ||
+                        !EsSesionVigente(generacion, uid))
+                    {
+                        return;
+                    }
+
+                    puedeEliminar = rendicionAsociada is not null &&
+                                    string.Equals(rendicionAsociada.Estado, "Borrador", StringComparison.OrdinalIgnoreCase);
+                }
+                else
+                {
+                    puedeEliminar = false;
+                }
+            }
+
+            BtnEliminar.IsVisible = puedeEliminar;
             CardPrincipal.IsVisible = true;
             CardDetalles.IsVisible = true;
             BorderNoEncontrado.IsVisible = false;
@@ -241,6 +271,12 @@ public partial class DetalleGasto : ContentPage
             BorderEstado.Stroke = Color.FromArgb("#EF4444");
             LblEstado.TextColor = Color.FromArgb("#991B1B");
         }
+        else if (string.Equals(estado, "En Rendición", StringComparison.OrdinalIgnoreCase))
+        {
+            BorderEstado.BackgroundColor = Color.FromArgb("#EAF5FB");
+            BorderEstado.Stroke = Color.FromArgb("#1686A3");
+            LblEstado.TextColor = Color.FromArgb("#124B63");
+        }
         else
         {
             BorderEstado.BackgroundColor = Color.FromArgb("#FEF3C7");
@@ -248,44 +284,6 @@ public partial class DetalleGasto : ContentPage
             LblEstado.TextColor = Color.FromArgb("#B45309");
         }
     }
-
-    private async Task CambiarEstadoAsync(string nuevoEstado)
-    {
-        var gasto = _gastoActual;
-        var generacion = _gastoActualGeneracion;
-        var uid = _gastoActualUid;
-        if (gasto is null || !EsSesionVigente(generacion, uid))
-        {
-            LimpiarDetalleActual(mostrarNoEncontrado: false);
-            return;
-        }
-
-        string estadoAnterior = gasto.Estado;
-        gasto.Estado = nuevoEstado;
-        bool guardado = _gastoServicio is GastoServicio gastoServicioConcreto
-            ? await gastoServicioConcreto.GuardarGastoSiSesionVigenteAsync(gasto, generacion, uid)
-            : await _gastoServicio.GuardarGastoAsync(gasto);
-
-        if (!EsSesionVigente(generacion, uid) || !ReferenceEquals(_gastoActual, gasto))
-        {
-            gasto.Estado = estadoAnterior;
-            return;
-        }
-
-        if (guardado)
-        {
-            LblEstado.Text = nuevoEstado;
-            ActualizarColorEstado(nuevoEstado);
-        }
-        else
-        {
-            gasto.Estado = estadoAnterior;
-        }
-    }
-
-    private async void OnMarcarPendienteClicked(object? sender, EventArgs e) => await CambiarEstadoAsync("Pendiente");
-    private async void OnMarcarAprobadoClicked(object? sender, EventArgs e) => await CambiarEstadoAsync("Aprobado");
-    private async void OnMarcarRechazadoClicked(object? sender, EventArgs e) => await CambiarEstadoAsync("Rechazado");
 
     private async void OnEliminarClicked(object? sender, EventArgs e)
     {

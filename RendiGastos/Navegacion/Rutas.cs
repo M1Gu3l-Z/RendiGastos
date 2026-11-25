@@ -19,6 +19,7 @@ public static class Rutas
     // Rutas absolutas para navegación directa a RENDICIONES
     public const string Rendiciones = "Rendiciones";
     public const string CrearRendicion = "CrearRendicion";
+    public const string DetalleRendicion = "DetalleRendicion";
 
     // Rutas de GASTOS
     public const string Gastos = "Gastos";

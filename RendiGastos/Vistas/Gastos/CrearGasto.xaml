@@ -191,34 +191,17 @@
                                 BackgroundColor="Transparent" />
                     </Border>
 
-                    <!-- Tipo de comprobante y Estado -->
-                    <Grid ColumnDefinitions="*, *" ColumnSpacing="10">
-                        <VerticalStackLayout Grid.Column="0">
-                            <Label Text="Tipo Comprobante" FontSize="12" FontAttributes="Bold" TextColor="#4B6573" Margin="4,0,0,5" />
-                            <Border Style="{StaticResource CampoBorde}">
-                                <Picker x:Name="PkTipoComprobante"
-                                        Title="Tipo"
-                                        FontSize="13.5"
-                                        HeightRequest="46"
-                                        VerticalOptions="Center"
-                                        TextColor="#1E3A47"
-                                        BackgroundColor="Transparent" />
-                            </Border>
-                        </VerticalStackLayout>
-
-                        <VerticalStackLayout Grid.Column="1">
-                            <Label Text="Estado" FontSize="12" FontAttributes="Bold" TextColor="#4B6573" Margin="4,0,0,5" />
-                            <Border Style="{StaticResource CampoBorde}">
-                                <Picker x:Name="PkEstado"
-                                        Title="Estado"
-                                        FontSize="13.5"
-                                        HeightRequest="46"
-                                        VerticalOptions="Center"
-                                        TextColor="#1E3A47"
-                                        BackgroundColor="Transparent" />
-                            </Border>
-                        </VerticalStackLayout>
-                    </Grid>
+                    <!-- Tipo de comprobante -->
+                    <Label Text="Tipo Comprobante" FontSize="12" FontAttributes="Bold" TextColor="#4B6573" Margin="4,0,0,5" />
+                    <Border Style="{StaticResource CampoBorde}">
+                        <Picker x:Name="PkTipoComprobante"
+                                Title="Tipo"
+                                FontSize="13.5"
+                                HeightRequest="46"
+                                VerticalOptions="Center"
+                                TextColor="#1E3A47"
+                                BackgroundColor="Transparent" />
+                    </Border>
 
                     <!-- RUC Emisor y Serie-Número (opcionales / llenados por Scanit) -->
                     <Grid ColumnDefinitions="*, *" ColumnSpacing="10">

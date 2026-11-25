@@ -73,7 +73,131 @@ public class RendicionServicio : IRendicionServicio
                string.Equals(estadoActual, "Pendiente", StringComparison.OrdinalIgnoreCase);
     }
 
+    private bool EsSesionEsperadaVigente(long generacionEsperada, string? uidEsperado)
+    {
+        if (string.IsNullOrWhiteSpace(uidEsperado) ||
+            string.Equals(uidEsperado, "usuario_local", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (_autenticacion is AutenticacionServicio authConcreto)
+        {
+            return authConcreto.EsSesionVigente(generacionEsperada, uidEsperado);
+        }
+
+        return string.Equals(_autenticacion.ObtenerUidActual(), uidEsperado, StringComparison.Ordinal);
+    }
+
+    private static async Task<List<RendicionGasto>> ObtenerRelacionesPorRendicionesAsync(
+        SQLiteAsyncConnection db,
+        IReadOnlyCollection<string> rendicionIds)
+    {
+        var resultado = new List<RendicionGasto>();
+        if (rendicionIds.Count == 0)
+            return resultado;
+
+        var ids = rendicionIds.Where(id => !string.IsNullOrWhiteSpace(id)).Distinct(StringComparer.Ordinal).ToList();
+        const int tamanoLote = 100;
+        for (int i = 0; i < ids.Count; i += tamanoLote)
+        {
+            var lote = ids.Skip(i).Take(tamanoLote).ToList();
+            var placeholders = string.Join(",", Enumerable.Repeat("?", lote.Count));
+            var sql = $"SELECT * FROM \"rendiciones_gastos\" WHERE \"RendicionId\" IN ({placeholders});";
+            var filas = await db.QueryAsync<RendicionGasto>(sql, lote.Cast<object>().ToArray());
+            resultado.AddRange(filas);
+        }
+
+        return resultado;
+    }
+
+    private static async Task<List<Gasto>> ObtenerGastosPorIdsDeUsuarioAsync(
+        SQLiteAsyncConnection db,
+        string uid,
+        IReadOnlyCollection<string> gastoIds)
+    {
+        var resultado = new List<Gasto>();
+        if (gastoIds.Count == 0)
+            return resultado;
+
+        var ids = gastoIds.Where(id => !string.IsNullOrWhiteSpace(id)).Distinct(StringComparer.Ordinal).ToList();
+        const int tamanoLote = 100;
+        for (int i = 0; i < ids.Count; i += tamanoLote)
+        {
+            var lote = ids.Skip(i).Take(tamanoLote).ToList();
+            var placeholders = string.Join(",", Enumerable.Repeat("?", lote.Count));
+            var sql = $"SELECT * FROM \"gastos\" WHERE \"UsuarioId\" = ? AND \"Id\" IN ({placeholders});";
+            var parametros = new object[lote.Count + 1];
+            parametros[0] = uid;
+            for (int j = 0; j < lote.Count; j++)
+            {
+                parametros[j + 1] = lote[j];
+            }
+
+            var filas = await db.QueryAsync<Gasto>(sql, parametros);
+            resultado.AddRange(filas);
+        }
+
+        return resultado;
+    }
+
+    private static async Task<List<Comprobante>> ObtenerComprobantesPorIdsAsync(
+        SQLiteAsyncConnection db,
+        IReadOnlyCollection<string> comprobanteIds)
+    {
+        var resultado = new List<Comprobante>();
+        if (comprobanteIds.Count == 0)
+            return resultado;
+
+        var ids = comprobanteIds.Where(id => !string.IsNullOrWhiteSpace(id)).Distinct(StringComparer.Ordinal).ToList();
+        const int tamanoLote = 100;
+        for (int i = 0; i < ids.Count; i += tamanoLote)
+        {
+            var lote = ids.Skip(i).Take(tamanoLote).ToList();
+            var placeholders = string.Join(",", Enumerable.Repeat("?", lote.Count));
+            var sql = $"SELECT * FROM \"comprobantes\" WHERE \"Id\" IN ({placeholders});";
+            var filas = await db.QueryAsync<Comprobante>(sql, lote.Cast<object>().ToArray());
+            resultado.AddRange(filas);
+        }
+
+        return resultado;
+    }
+
+    private static void CalcularTotalesPorMoneda(
+        IEnumerable<Gasto> gastos,
+        out decimal totalPen,
+        out decimal totalUsd,
+        out bool tienePen,
+        out bool tieneUsd)
+    {
+        totalPen = 0m;
+        totalUsd = 0m;
+        tienePen = false;
+        tieneUsd = false;
+
+        foreach (var g in gastos)
+        {
+            if (IntentarNormalizarMoneda(g.Moneda, out var monedaNorm, out _) &&
+                string.Equals(monedaNorm, "USD", StringComparison.OrdinalIgnoreCase))
+            {
+                totalUsd += g.Monto;
+                tieneUsd = true;
+            }
+            else
+            {
+                totalPen += g.Monto;
+                tienePen = true;
+            }
+        }
+    }
+
     public async Task<IEnumerable<Rendicion>> ObtenerRendicionesAsync()
+    {
+        var resumenes = await ObtenerRendicionesConResumenAsync();
+        return resumenes.Select(r => r.Rendicion).ToList();
+    }
+
+    public async Task<IReadOnlyList<RendicionResumenLista>> ObtenerRendicionesConResumenAsync()
     {
         try
         {
@@ -82,7 +206,7 @@ public class RendicionServicio : IRendicionServicio
             if (string.IsNullOrWhiteSpace(uid))
             {
                 _ultimoError = "No existe una sesión de usuario válida.";
-                return Array.Empty<Rendicion>();
+                return Array.Empty<RendicionResumenLista>();
             }
 
             var db = await _sqlite.ObtenerConexionAsync();
@@ -91,23 +215,36 @@ public class RendicionServicio : IRendicionServicio
                 .Where(r => r.UsuarioId == uid)
                 .ToListAsync();
 
+            if (rendiciones.Count == 0)
+            {
+                return Array.Empty<RendicionResumenLista>();
+            }
+
             var idsRendicionesUsuario = rendiciones
                 .Select(r => r.Id)
                 .Where(id => !string.IsNullOrWhiteSpace(id))
-                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
 
-            var relaciones = idsRendicionesUsuario.Count > 0
-                ? (await db.Table<RendicionGasto>().ToListAsync())
-                    .Where(rg => idsRendicionesUsuario.Contains(rg.RendicionId))
-                    .ToList()
-                : new List<RendicionGasto>();
+            var relaciones = await ObtenerRelacionesPorRendicionesAsync(db, idsRendicionesUsuario);
 
             var relacionesPorRendicion = relaciones
                 .GroupBy(rg => rg.RendicionId, StringComparer.OrdinalIgnoreCase)
                 .ToDictionary(g => g.Key, g => g.Select(x => x.GastoId).ToList(), StringComparer.OrdinalIgnoreCase);
 
-            foreach (var rendicion in rendiciones)
+            var gastoIds = relaciones
+                .Select(rg => rg.GastoId)
+                .Where(id => !string.IsNullOrWhiteSpace(id))
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+
+            var gastosUsuario = await ObtenerGastosPorIdsDeUsuarioAsync(db, uid, gastoIds);
+            var gastosPorId = gastosUsuario.ToDictionary(g => g.Id, StringComparer.Ordinal);
+
+            var resultado = new List<RendicionResumenLista>(rendiciones.Count);
+            foreach (var rendicion in rendiciones.OrderByDescending(r => r.FechaCreacion))
             {
+                var gastosAsociados = new List<Gasto>();
                 if (relacionesPorRendicion.TryGetValue(rendicion.Id, out var gastosIds))
                 {
                     rendicion.GastosIds = gastosIds;
@@ -115,16 +252,55 @@ public class RendicionServicio : IRendicionServicio
                     {
                         rendicion.CantidadGastos = gastosIds.Count;
                     }
+
+                    foreach (var gId in gastosIds)
+                    {
+                        if (gastosPorId.TryGetValue(gId, out var gasto))
+                        {
+                            gastosAsociados.Add(gasto);
+                        }
+                    }
                 }
+
+                CalcularTotalesPorMoneda(
+                    gastosAsociados,
+                    out var totalPen,
+                    out var totalUsd,
+                    out var tienePen,
+                    out var tieneUsd);
+
+                if (!tienePen && !tieneUsd && rendicion.Total > 0)
+                {
+                    if (IntentarNormalizarMoneda(rendicion.Moneda, out var monedaRend, out _) &&
+                        string.Equals(monedaRend, "USD", StringComparison.OrdinalIgnoreCase))
+                    {
+                        totalUsd = rendicion.Total;
+                        tieneUsd = true;
+                    }
+                    else
+                    {
+                        totalPen = rendicion.Total;
+                        tienePen = true;
+                    }
+                }
+
+                resultado.Add(new RendicionResumenLista
+                {
+                    Rendicion = rendicion,
+                    TotalPen = totalPen,
+                    TotalUsd = totalUsd,
+                    TieneGastosPen = tienePen,
+                    TieneGastosUsd = tieneUsd
+                });
             }
 
-            return rendiciones.OrderByDescending(r => r.FechaCreacion).ToList();
+            return resultado;
         }
         catch (Exception ex)
         {
             _ultimoError = $"Error al obtener rendiciones de SQLite: {ex.Message}";
             System.Diagnostics.Debug.WriteLine($"[SQLITE-RENDICIONES] {_ultimoError}");
-            return Array.Empty<Rendicion>();
+            return Array.Empty<RendicionResumenLista>();
         }
     }
 
@@ -166,12 +342,111 @@ public class RendicionServicio : IRendicionServicio
         }
     }
 
-    public Task<bool> CrearRendicionAsync(Rendicion rendicion)
+    public async Task<RendicionDetalleInfo?> ObtenerDetalleRendicionAsync(string id)
     {
-        return GuardarRendicionAsync(rendicion);
+        if (string.IsNullOrWhiteSpace(id))
+            return null;
+
+        try
+        {
+            _ultimoError = null;
+            var uid = await ObtenerUidUsuarioActualAsync();
+            if (string.IsNullOrWhiteSpace(uid))
+            {
+                _ultimoError = "No existe una sesión de usuario válida.";
+                return null;
+            }
+
+            var db = await _sqlite.ObtenerConexionAsync();
+            var rendicion = await db.Table<Rendicion>()
+                .Where(r => r.Id == id && r.UsuarioId == uid)
+                .FirstOrDefaultAsync();
+
+            if (rendicion is null)
+                return null;
+
+            var relaciones = await db.Table<RendicionGasto>()
+                .Where(rg => rg.RendicionId == id)
+                .ToListAsync();
+
+            var gastosIds = relaciones
+                .Select(rg => rg.GastoId)
+                .Where(gId => !string.IsNullOrWhiteSpace(gId))
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+
+            rendicion.GastosIds = gastosIds;
+
+            var gastos = await ObtenerGastosPorIdsDeUsuarioAsync(db, uid, gastosIds);
+            var categorias = await db.Table<CategoriaGasto>().ToListAsync();
+            var categoriasPorId = categorias.ToDictionary(c => c.Id, StringComparer.OrdinalIgnoreCase);
+
+            var comprobanteIds = gastos
+                .Where(g => !string.IsNullOrWhiteSpace(g.ComprobanteId))
+                .Select(g => g.ComprobanteId!)
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+
+            var comprobantes = await ObtenerComprobantesPorIdsAsync(db, comprobanteIds);
+            var comprobantesPorId = comprobantes.ToDictionary(c => c.Id, StringComparer.Ordinal);
+
+            foreach (var g in gastos)
+            {
+                if (!string.IsNullOrWhiteSpace(g.CategoriaGastoId) &&
+                    categoriasPorId.TryGetValue(g.CategoriaGastoId, out var cat))
+                {
+                    g.Categoria = cat;
+                }
+
+                if (!string.IsNullOrWhiteSpace(g.ComprobanteId) &&
+                    comprobantesPorId.TryGetValue(g.ComprobanteId, out var comp))
+                {
+                    g.Comprobante = comp;
+                }
+            }
+
+            var gastosOrdenados = gastos.OrderByDescending(g => g.Fecha).ToList();
+            CalcularTotalesPorMoneda(
+                gastosOrdenados,
+                out var totalPen,
+                out var totalUsd,
+                out var tienePen,
+                out var tieneUsd);
+
+            return new RendicionDetalleInfo
+            {
+                Rendicion = rendicion,
+                Gastos = gastosOrdenados,
+                TotalPen = totalPen,
+                TotalUsd = totalUsd,
+                TieneGastosPen = tienePen,
+                TieneGastosUsd = tieneUsd
+            };
+        }
+        catch (Exception ex)
+        {
+            _ultimoError = $"Error al obtener el detalle de la rendición: {ex.Message}";
+            System.Diagnostics.Debug.WriteLine($"[SQLITE-RENDICIONES] {_ultimoError}");
+            return null;
+        }
     }
 
-    public async Task<bool> GuardarRendicionAsync(Rendicion rendicion)
+    public Task<bool> CrearRendicionAsync(Rendicion rendicion)
+    {
+        return GuardarRendicionInternoAsync(rendicion, generacionEsperada: null, uidEsperado: null);
+    }
+
+    public Task<bool> GuardarRendicionAsync(Rendicion rendicion)
+    {
+        return GuardarRendicionInternoAsync(rendicion, generacionEsperada: null, uidEsperado: null);
+    }
+
+    public Task<bool> GuardarRendicionSiSesionVigenteAsync(Rendicion rendicion, long generacionEsperada, string? uidEsperado)
+    {
+        return GuardarRendicionInternoAsync(rendicion, generacionEsperada, uidEsperado);
+    }
+
+    private async Task<bool> GuardarRendicionInternoAsync(Rendicion rendicion, long? generacionEsperada, string? uidEsperado)
     {
         if (rendicion is null)
             return false;
@@ -179,7 +454,21 @@ public class RendicionServicio : IRendicionServicio
         try
         {
             _ultimoError = null;
-            var uid = await ObtenerUidUsuarioActualAsync();
+            string? uid;
+            if (generacionEsperada.HasValue)
+            {
+                if (!EsSesionEsperadaVigente(generacionEsperada.Value, uidEsperado))
+                {
+                    _ultimoError = "La sesión cambió o expiró antes de guardar la rendición.";
+                    return false;
+                }
+                uid = uidEsperado;
+            }
+            else
+            {
+                uid = await ObtenerUidUsuarioActualAsync();
+            }
+
             if (string.IsNullOrWhiteSpace(uid))
             {
                 _ultimoError = "No se puede guardar la rendición sin una sesión de usuario válida.";
@@ -234,12 +523,24 @@ public class RendicionServicio : IRendicionServicio
 
             if (estadoDestino == "Enviada" && idsSolicitadosOrdenados.Count == 0)
             {
-                _ultimoError = "No se puede enviar una rendición sin gastos asociados.";
+                _ultimoError = "No se puede preparar para envío una rendición sin gastos asociados.";
+                return false;
+            }
+
+            if (generacionEsperada.HasValue && !EsSesionEsperadaVigente(generacionEsperada.Value, uid))
+            {
+                _ultimoError = "La sesión cambió o expiró antes de confirmar el guardado de la rendición.";
                 return false;
             }
 
             await _sqlite.EjecutarEnTransaccionAsync(tran =>
             {
+                if (generacionEsperada.HasValue && !EsSesionEsperadaVigente(generacionEsperada.Value, uid))
+                {
+                    throw new ReglaNegocioRendicionException(
+                        "La sesión cambió o expiró antes de confirmar el guardado de la rendición.");
+                }
+
                 Rendicion? rendicionEnBd = null;
                 if (!string.IsNullOrWhiteSpace(rendicion.Id))
                 {
@@ -535,7 +836,17 @@ public class RendicionServicio : IRendicionServicio
         }
     }
 
-    public async Task<bool> EliminarRendicionAsync(string id)
+    public Task<bool> EliminarRendicionAsync(string id)
+    {
+        return EliminarRendicionInternoAsync(id, generacionEsperada: null, uidEsperado: null);
+    }
+
+    public Task<bool> EliminarRendicionSiSesionVigenteAsync(string id, long generacionEsperada, string? uidEsperado)
+    {
+        return EliminarRendicionInternoAsync(id, generacionEsperada, uidEsperado);
+    }
+
+    private async Task<bool> EliminarRendicionInternoAsync(string id, long? generacionEsperada, string? uidEsperado)
     {
         if (string.IsNullOrWhiteSpace(id))
             return false;
@@ -543,7 +854,21 @@ public class RendicionServicio : IRendicionServicio
         try
         {
             _ultimoError = null;
-            var uid = await ObtenerUidUsuarioActualAsync();
+            string? uid;
+            if (generacionEsperada.HasValue)
+            {
+                if (!EsSesionEsperadaVigente(generacionEsperada.Value, uidEsperado))
+                {
+                    _ultimoError = "La sesión cambió o expiró antes de eliminar la rendición.";
+                    return false;
+                }
+                uid = uidEsperado;
+            }
+            else
+            {
+                uid = await ObtenerUidUsuarioActualAsync();
+            }
+
             if (string.IsNullOrWhiteSpace(uid))
             {
                 _ultimoError = "No se puede eliminar la rendición sin una sesión de usuario válida.";
@@ -552,6 +877,12 @@ public class RendicionServicio : IRendicionServicio
 
             await _sqlite.EjecutarEnTransaccionAsync(tran =>
             {
+                if (generacionEsperada.HasValue && !EsSesionEsperadaVigente(generacionEsperada.Value, uid))
+                {
+                    throw new ReglaNegocioRendicionException(
+                        "La sesión cambió o expiró antes de confirmar la eliminación de la rendición.");
+                }
+
                 var rendicion = tran.Find<Rendicion>(id);
                 if (rendicion is null || !string.Equals(rendicion.UsuarioId, uid, StringComparison.Ordinal))
                 {

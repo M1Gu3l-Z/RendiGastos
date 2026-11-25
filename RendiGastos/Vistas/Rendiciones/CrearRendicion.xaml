@@ -17,8 +17,8 @@
     <ContentPage.Resources>
         <Style x:Key="CampoBorde" TargetType="Border">
             <Setter Property="BackgroundColor" Value="#F5FAFD" />
-            <Setter Property="Stroke" Value="Transparent" />
-            <Setter Property="StrokeThickness" Value="0" />
+            <Setter Property="Stroke" Value="#D7E7EE" />
+            <Setter Property="StrokeThickness" Value="1" />
             <Setter Property="StrokeShape" Value="RoundRectangle 14" />
             <Setter Property="HeightRequest" Value="46" />
             <Setter Property="Padding" Value="14,0" />
@@ -27,7 +27,7 @@
         <Style x:Key="CampoEntry" TargetType="Entry">
             <Setter Property="HeightRequest" Value="44" />
             <Setter Property="FontSize" Value="14" />
-            <Setter Property="TextColor" Value="#1E3A47" />
+            <Setter Property="TextColor" Value="#124B63" />
             <Setter Property="PlaceholderColor" Value="#9CB1BC" />
             <Setter Property="BackgroundColor" Value="Transparent" />
             <Setter Property="VerticalOptions" Value="Center" />
@@ -55,7 +55,7 @@
                         Text="←"
                         Clicked="OnVolverClicked"
                         BackgroundColor="#FFFFFF"
-                        TextColor="#173847"
+                        TextColor="#124B63"
                         BorderColor="#D7E7EE"
                         BorderWidth="1"
                         FontSize="18"
@@ -66,12 +66,13 @@
                         Padding="0" />
 
                 <VerticalStackLayout Grid.Column="1" VerticalOptions="Center" Spacing="1">
-                    <Label Text="NUEVA RENDICIÓN"
+                    <Label x:Name="LblCabeceraTitulo"
+                           Text="NUEVA RENDICIÓN"
                            FontSize="15"
                            FontAttributes="Bold"
-                           TextColor="#173847"
+                           TextColor="#124B63"
                            CharacterSpacing="0.8" />
-                    <Label Text="INTAI S.A.C." FontSize="11" TextColor="#6B8290" />
+                    <Label Text="INTAI S.A.C." FontSize="11" TextColor="#5C768D" />
                 </VerticalStackLayout>
             </Grid>
 
@@ -79,24 +80,27 @@
             <ScrollView Grid.Row="1" VerticalScrollBarVisibility="Never">
                 <Border HorizontalOptions="Fill"
                         VerticalOptions="Start"
-                        MaximumWidthRequest="500"
+                        MaximumWidthRequest="580"
                         Margin="20,8,20,24"
                         Padding="20,20,20,22"
                         BackgroundColor="#FFFFFF"
-                        Stroke="Transparent"
-                        StrokeThickness="0"
+                        Stroke="#E1EDF3"
+                        StrokeThickness="1"
                         StrokeShape="RoundRectangle 22">
 
                     <VerticalStackLayout Spacing="0">
-                        <Label Text="Crear Informe de Rendición"
+                        <Label x:Name="LblFormularioTitulo"
+                               Text="Crear Informe de Rendición"
                                FontSize="20"
                                FontAttributes="Bold"
-                               TextColor="#123342"
+                               TextColor="#124B63"
                                HorizontalOptions="Center" />
 
-                        <Label Text="Agrupa tus gastos pendientes por proyecto o comisión"
+                        <Label x:Name="LblFormularioSubtitulo"
+                               Text="Agrupa tus gastos pendientes de una sola moneda por proyecto o comisión"
                                FontSize="12.5"
-                               TextColor="#6B8290"
+                               TextColor="#5C768D"
+                               HorizontalTextAlignment="Center"
                                HorizontalOptions="Center"
                                Margin="0,4,0,16" />
 
@@ -104,8 +108,8 @@
                         <Border x:Name="ErrorBorder"
                                 IsVisible="False"
                                 BackgroundColor="#FEE2E2"
-                                Stroke="Transparent"
-                                StrokeThickness="0"
+                                Stroke="#FCA5A5"
+                                StrokeThickness="1"
                                 StrokeShape="RoundRectangle 12"
                                 Padding="12,8"
                                 Margin="0,0,0,12">
@@ -116,7 +120,7 @@
                         </Border>
 
                         <!-- Título -->
-                        <Label Text="Título de la rendición *" FontSize="12" FontAttributes="Bold" TextColor="#4B6573" Margin="2,0,0,5" />
+                        <Label Text="Título de la rendición *" FontSize="12" FontAttributes="Bold" TextColor="#124B63" Margin="2,0,0,5" />
                         <Border Style="{StaticResource CampoBorde}">
                             <Entry x:Name="TxtTitulo"
                                    Style="{StaticResource CampoEntry}"
@@ -125,7 +129,7 @@
                         </Border>
 
                         <!-- Descripción -->
-                        <Label Text="Descripción o centro de costo" FontSize="12" FontAttributes="Bold" TextColor="#4B6573" Margin="2,0,0,5" />
+                        <Label Text="Descripción o centro de costo" FontSize="12" FontAttributes="Bold" TextColor="#124B63" Margin="2,0,0,5" />
                         <Border BackgroundColor="#F5FAFD"
                                 Stroke="#D7E7EE"
                                 StrokeThickness="1"
@@ -135,32 +139,112 @@
                             <Editor x:Name="TxtDescripcion"
                                     HeightRequest="76"
                                     FontSize="13.5"
-                                    TextColor="#1E3A47"
+                                    TextColor="#124B63"
                                     Placeholder="Detalla el motivo de la comisión u orden de servicio..."
                                     PlaceholderColor="#9CB1BC"
                                     BackgroundColor="Transparent" />
                         </Border>
 
-                        <!-- Selección de Gastos Pendientes para Incluir -->
-                        <Grid ColumnDefinitions="*, Auto" Margin="2,0,2,8">
+                        <!-- Selector de Moneda (Una sola moneda por rendición: PEN o USD) -->
+                        <Label Text="Moneda de la rendición *" FontSize="12" FontAttributes="Bold" TextColor="#124B63" Margin="2,0,0,6" />
+                        <Grid ColumnDefinitions="*, *" ColumnSpacing="10" Margin="0,0,0,14">
+                            <Border x:Name="CardMonedaPen"
+                                    Grid.Column="0"
+                                    BackgroundColor="#EAF5FB"
+                                    Stroke="#1686A3"
+                                    StrokeThickness="1.5"
+                                    StrokeShape="RoundRectangle 12"
+                                    Padding="12,10">
+                                <Border.GestureRecognizers>
+                                    <TapGestureRecognizer Tapped="OnMonedaPenTapped" />
+                                </Border.GestureRecognizers>
+                                <VerticalStackLayout Spacing="2" HorizontalOptions="Center">
+                                    <Label Text="PEN · Soles (S/)"
+                                           FontSize="13"
+                                           FontAttributes="Bold"
+                                           TextColor="#124B63"
+                                           HorizontalTextAlignment="Center" />
+                                    <Label x:Name="LblEstadoPen"
+                                           Text="✓ Seleccionada"
+                                           FontSize="11"
+                                           TextColor="#1686A3"
+                                           HorizontalTextAlignment="Center" />
+                                </VerticalStackLayout>
+                            </Border>
+
+                            <Border x:Name="CardMonedaUsd"
+                                    Grid.Column="1"
+                                    BackgroundColor="#FFFFFF"
+                                    Stroke="#D7E7EE"
+                                    StrokeThickness="1"
+                                    StrokeShape="RoundRectangle 12"
+                                    Padding="12,10">
+                                <Border.GestureRecognizers>
+                                    <TapGestureRecognizer Tapped="OnMonedaUsdTapped" />
+                                </Border.GestureRecognizers>
+                                <VerticalStackLayout Spacing="2" HorizontalOptions="Center">
+                                    <Label Text="USD · Dólares ($)"
+                                           FontSize="13"
+                                           FontAttributes="Bold"
+                                           TextColor="#124B63"
+                                           HorizontalTextAlignment="Center" />
+                                    <Label x:Name="LblEstadoUsd"
+                                           Text="Tocar para elegir"
+                                           FontSize="11"
+                                           TextColor="#6B8290"
+                                           HorizontalTextAlignment="Center" />
+                                </VerticalStackLayout>
+                            </Border>
+                        </Grid>
+
+                        <!-- Selección de Gastos Disponibles -->
+                        <Grid ColumnDefinitions="*, Auto" Margin="2,0,2,6">
                             <Label Grid.Column="0"
-                                   Text="Comprobantes a incluir"
+                                   Text="Comprobantes compatibles"
                                    FontSize="13"
                                    FontAttributes="Bold"
-                                   TextColor="#173847"
+                                   TextColor="#124B63"
                                    VerticalOptions="Center" />
                             <Label x:Name="LblResumenSeleccion"
                                    Grid.Column="1"
                                    Text="S/ 0.00 (0)"
                                    FontSize="13"
                                    FontAttributes="Bold"
-                                   TextColor="#1995C9"
+                                   TextColor="#1686A3"
                                    VerticalOptions="Center" />
                         </Grid>
 
+                        <HorizontalStackLayout x:Name="BarraAccionesSeleccion"
+                                               Spacing="10"
+                                               Margin="0,0,0,8"
+                                               IsVisible="False">
+                            <Button Text="Seleccionar todos"
+                                    Clicked="OnSeleccionarTodosClicked"
+                                    BackgroundColor="#EAF5FB"
+                                    TextColor="#124B63"
+                                    BorderColor="Transparent"
+                                    BorderWidth="0"
+                                    FontSize="11.5"
+                                    FontAttributes="Bold"
+                                    HeightRequest="32"
+                                    CornerRadius="8"
+                                    Padding="10,0" />
+                            <Button Text="Quitar selección"
+                                    Clicked="OnLimpiarSeleccionClicked"
+                                    BackgroundColor="#F4F7FB"
+                                    TextColor="#5C768D"
+                                    BorderColor="#D7E7EE"
+                                    BorderWidth="1"
+                                    FontSize="11.5"
+                                    FontAttributes="Bold"
+                                    HeightRequest="32"
+                                    CornerRadius="8"
+                                    Padding="10,0" />
+                        </HorizontalStackLayout>
+
                         <Border BackgroundColor="#F5FAFD"
-                                Stroke="Transparent"
-                                StrokeThickness="0"
+                                Stroke="#D7E7EE"
+                                StrokeThickness="1"
                                 StrokeShape="RoundRectangle 14"
                                 Padding="12"
                                 Margin="0,0,0,18">
@@ -172,29 +256,31 @@
                             </VerticalStackLayout>
                         </Border>
 
-                        <!-- Botones Guardar Borrador / Enviar Rendición -->
-                        <Grid ColumnDefinitions="*, 1.3*" ColumnSpacing="10">
-                            <Button Grid.Column="0"
-                                    Text="Guardar Borrador"
+                        <!-- Botones Guardar Borrador / Preparar para envío -->
+                        <Grid ColumnDefinitions="*, 1.25*" ColumnSpacing="10">
+                            <Button x:Name="BtnGuardarBorrador"
+                                    Grid.Column="0"
+                                    Text="Guardar borrador"
                                     Clicked="OnGuardarBorradorClicked"
-                                    BackgroundColor="#E0F2FE"
-                                    TextColor="#0369A1"
-                                    BorderColor="Transparent"
-                                    BorderWidth="0"
+                                    BackgroundColor="#EAF5FB"
+                                    TextColor="#124B63"
+                                    BorderColor="#1686A3"
+                                    BorderWidth="1"
                                     FontAttributes="Bold"
                                     FontSize="13"
                                     HeightRequest="48"
                                     CornerRadius="14" />
 
-                            <Button Grid.Column="1"
-                                    Text="Enviar Rendición ⚡"
-                                    Clicked="OnEnviarRendicionClicked"
-                                    BackgroundColor="#1995C9"
+                            <Button x:Name="BtnPrepararEnvio"
+                                    Grid.Column="1"
+                                    Text="Preparar para envío"
+                                    Clicked="OnPrepararEnvioClicked"
+                                    BackgroundColor="#1686A3"
                                     TextColor="#FFFFFF"
                                     BorderColor="Transparent"
                                     BorderWidth="0"
                                     FontAttributes="Bold"
-                                    FontSize="14"
+                                    FontSize="13.5"
                                     HeightRequest="48"
                                     CornerRadius="14" />
                         </Grid>

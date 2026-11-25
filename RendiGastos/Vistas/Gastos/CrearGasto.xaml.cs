@@ -151,9 +151,6 @@ public partial class CrearGasto : ContentPage
         PkTipoComprobante.ItemsSource = TiposComprobante;
         PkTipoComprobante.SelectedIndex = 0;
 
-        PkEstado.ItemsSource = new List<string> { "Pendiente", "Aprobado", "Rechazado" };
-        PkEstado.SelectedIndex = 0;
-
         await CargarCategoriasAsync(generacion, uid!);
         if (!EsSesionVigente(generacion, uid))
         {
@@ -181,6 +178,12 @@ public partial class CrearGasto : ContentPage
             _borradorCargado = borrador;
             _borradorGeneracionSesion = generacion;
             _borradorUidSesion = uid;
+
+            var monedaBorrador = !string.IsNullOrWhiteSpace(_borradorCargado.Moneda)
+                ? _borradorCargado.Moneda
+                : (_borradorCargado.Comprobante?.Moneda ?? "PEN");
+            var simboloBorrador = SimboloDeMoneda(monedaBorrador);
+            LblMontoMoneda.Text = $"Importe Total ({simboloBorrador}) *";
 
             BannerScanit.IsVisible = true;
             TxtDescripcion.Text = _borradorCargado.Descripcion;
@@ -355,7 +358,7 @@ public partial class CrearGasto : ContentPage
                 Moneda = comprobante.Moneda,
                 SimboloMoneda = comprobante.SimboloMoneda,
                 Fecha = DpFecha.Date ?? DateTime.Now,
-                Estado = PkEstado.SelectedItem?.ToString() ?? "Pendiente",
+                Estado = "Pendiente",
                 CategoriaGastoId = categoriaSeleccionada.Id,
                 Categoria = categoriaSeleccionada,
                 ComprobanteId = comprobante.Id,
