@@ -78,7 +78,7 @@
                     <VerticalStackLayout Spacing="8">
                         <Label Text="TU ESPACIO DE CONTROL" FontSize="10" FontAttributes="Bold" CharacterSpacing="1.4" TextColor="#B8E6F0" />
                         <Label x:Name="LblSaludo" Text="¡Bienvenido de nuevo!" FontSize="22" FontAttributes="Bold" TextColor="White" />
-                        <Label Text="Escanea tus comprobantes con Scanit 2.0 y mantén tus rendiciones sincronizadas." FontSize="12.5" TextColor="#D9EDF2" />
+                        <Label Text="Escanea tus comprobantes con Scanit 2.0 y mantén tus rendiciones organizadas." FontSize="12.5" TextColor="#D9EDF2" />
 
                         <Grid ColumnDefinitions="1.3*, *" ColumnSpacing="10" Margin="0,6,0,0">
                             <Button Grid.Column="0"
@@ -264,11 +264,27 @@
                                     </VerticalStackLayout>
 
                                     <VerticalStackLayout Grid.Column="2" VerticalOptions="Center" HorizontalOptions="End" Spacing="3">
-                                        <Label Text="{Binding Monto, StringFormat='S/ {0:N2}'}"
-                                               FontSize="15"
+                                        <Label FontSize="15"
                                                FontAttributes="Bold"
                                                TextColor="#173847"
-                                               HorizontalTextAlignment="End" />
+                                               HorizontalTextAlignment="End">
+                                            <Label.FormattedText>
+                                                <FormattedString>
+                                                    <Span Text="{Binding SimboloMoneda}"
+                                                          FontSize="15"
+                                                          FontAttributes="Bold"
+                                                          TextColor="#173847" />
+                                                    <Span Text=" "
+                                                          FontSize="15"
+                                                          FontAttributes="Bold"
+                                                          TextColor="#173847" />
+                                                    <Span Text="{Binding Monto, StringFormat='{0:N2}'}"
+                                                          FontSize="15"
+                                                          FontAttributes="Bold"
+                                                          TextColor="#173847" />
+                                                </FormattedString>
+                                            </Label.FormattedText>
+                                        </Label>
                                         <Border BackgroundColor="#EAF5FB"
                                                 Stroke="Transparent"
                                                 StrokeThickness="0"

@@ -9,6 +9,13 @@ namespace RendiGastos.Vistas.Access;
 
 public partial class Inicio : ContentPage
 {
+    private const double TamanoFuenteTotalNormal = 18.0;
+    private const double TamanoFuenteTotalLargoUnaMoneda = 15.0;
+    private const double TamanoFuenteTotalMuyLargoUnaMoneda = 13.5;
+    private const double TamanoFuenteTotalMultimoneda = 13.5;
+    private const double TamanoFuenteTotalMultimonedaLargo = 12.0;
+    private const int CantidadGastosRecientes = 5;
+
     private readonly IGastoServicio _gastoServicio;
     private readonly IRendicionServicio _rendicionServicio;
     private readonly IAutenticacionServicio _autenticacion;
@@ -16,7 +23,8 @@ public partial class Inicio : ContentPage
     private long _generacionSesionActual;
     private string? _uidSesionActual;
     private long _solicitudCargaId;
-    private bool _navegando = false;
+    private long _operacionNavegacionId;
+    private bool _navegando;
 
     public Inicio(
         IGastoServicio gastoServicio,
@@ -70,32 +78,50 @@ public partial class Inicio : ContentPage
             var (generacion, uid) = ObtenerInstantaneaSesion();
             if (generacion != _generacionSesionActual ||
                 !string.Equals(uid, _uidSesionActual, StringComparison.Ordinal) ||
-                string.IsNullOrWhiteSpace(uid))
+                !EsUidAutenticadoValido(uid))
             {
                 _generacionSesionActual = generacion;
-                _uidSesionActual = uid;
+                _uidSesionActual = EsUidAutenticadoValido(uid) ? uid : null;
                 LimpiarEstadoVisual();
             }
         });
     }
 
+    private static bool EsUidAutenticadoValido(string? uid)
+    {
+        return !string.IsNullOrWhiteSpace(uid) &&
+               !string.Equals(uid, "usuario_local", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private string? ObtenerUidValido()
+    {
+        if (_autenticacion is AutenticacionServicio authConcreto && !authConcreto.TieneSesionValida())
+            return null;
+
+        var uid = _autenticacion.ObtenerUidActual();
+        return EsUidAutenticadoValido(uid) ? uid : null;
+    }
+
     private (long Generacion, string? Uid) ObtenerInstantaneaSesion()
     {
         if (_autenticacion is AutenticacionServicio authConcreto)
-            return authConcreto.ObtenerInstantaneaSesion();
+        {
+            var (generacion, uid) = authConcreto.ObtenerInstantaneaSesion();
+            return (generacion, EsUidAutenticadoValido(uid) ? uid : null);
+        }
 
-        return (0, _autenticacion.ObtenerUidActual());
+        return (0, ObtenerUidValido());
     }
 
     private bool EsSesionVigente(long generacionEsperada, string? uidEsperado)
     {
-        if (string.IsNullOrWhiteSpace(uidEsperado))
+        if (!EsUidAutenticadoValido(uidEsperado))
             return false;
 
         if (_autenticacion is AutenticacionServicio authConcreto)
             return authConcreto.EsSesionVigente(generacionEsperada, uidEsperado);
 
-        return string.Equals(_autenticacion.ObtenerUidActual(), uidEsperado, StringComparison.Ordinal);
+        return string.Equals(ObtenerUidValido(), uidEsperado, StringComparison.Ordinal);
     }
 
     private bool EsCargaVigente(long generacionEsperada, string uidEsperado, long cargaId)
@@ -104,10 +130,17 @@ public partial class Inicio : ContentPage
                EsSesionVigente(generacionEsperada, uidEsperado);
     }
 
-    private void LimpiarEstadoVisual()
+    private void RestaurarEstiloTotalMontoPorDefecto()
     {
-        LblSaludo.Text = "¡Hola!";
+        LblTotalMonto.FontSize = TamanoFuenteTotalNormal;
+        LblTotalMonto.MaxLines = 1;
+        LblTotalMonto.LineBreakMode = LineBreakMode.TailTruncation;
         LblTotalMonto.Text = "S/ 0.00";
+    }
+
+    private void LimpiarIndicadoresYRecientes()
+    {
+        RestaurarEstiloTotalMontoPorDefecto();
         LblTotalPendientes.Text = "0";
         LblTotalRendiciones.Text = "0";
         ListaRecientes.ItemsSource = null;
@@ -115,9 +148,16 @@ public partial class Inicio : ContentPage
         BorderVacio.IsVisible = true;
     }
 
+    private void LimpiarEstadoVisual()
+    {
+        LblSaludo.Text = "¡Hola!";
+        LimpiarIndicadoresYRecientes();
+    }
+
     protected override async void OnAppearing()
     {
         base.OnAppearing();
+        Interlocked.Increment(ref _operacionNavegacionId);
         _navegando = false;
         PanelContenido.Opacity = 1;
         SuscribirCambiosSesion();
@@ -142,6 +182,9 @@ public partial class Inicio : ContentPage
         }
 
         await ActualizarSaludoUsuarioAsync(generacion, uid!, cargaId);
+        if (!EsCargaVigente(generacion, uid!, cargaId))
+            return;
+
         await CargarMetricasAsync(generacion, uid!, cargaId);
     }
 
@@ -155,11 +198,34 @@ public partial class Inicio : ContentPage
 
             if (!string.IsNullOrWhiteSpace(correo))
             {
-                var nombreGuardado = Preferences.Get($"nombre_usuario_{correo.ToLowerInvariant()}", string.Empty);
-                var nombreMostrar = !string.IsNullOrWhiteSpace(nombreGuardado)
-                    ? nombreGuardado.Split(' ')[0]
-                    : correo.Split('@')[0];
-                LblSaludo.Text = $"¡Hola, {nombreMostrar}!";
+                var correoLimpio = correo.Trim();
+                var nombreGuardado = Preferences.Get($"nombre_usuario_{correoLimpio.ToLowerInvariant()}", string.Empty);
+                string? primerNombre = null;
+
+                if (!string.IsNullOrWhiteSpace(nombreGuardado))
+                {
+                    var partesNombre = nombreGuardado.Trim().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+                    if (partesNombre.Length > 0)
+                    {
+                        primerNombre = partesNombre[0];
+                    }
+                }
+
+                if (string.IsNullOrWhiteSpace(primerNombre))
+                {
+                    var partesCorreo = correoLimpio.Split('@', StringSplitOptions.RemoveEmptyEntries);
+                    if (partesCorreo.Length > 0)
+                    {
+                        primerNombre = partesCorreo[0].Trim();
+                    }
+                }
+
+                if (!EsCargaVigente(generacion, uid, cargaId))
+                    return;
+
+                LblSaludo.Text = !string.IsNullOrWhiteSpace(primerNombre)
+                    ? $"¡Hola, {primerNombre}!"
+                    : "¡Hola!";
             }
             else
             {
@@ -175,6 +241,124 @@ public partial class Inicio : ContentPage
         }
     }
 
+    private static (string Codigo, string Simbolo) ResolverMonedaGasto(Gasto gasto)
+    {
+        var monedaCruda = gasto.Moneda?.Trim() ?? string.Empty;
+        var monedaUpper = monedaCruda.ToUpperInvariant();
+        var simboloCrudo = gasto.SimboloMoneda?.Trim() ?? string.Empty;
+        var simboloUpper = simboloCrudo.ToUpperInvariant();
+
+        if (monedaUpper is "USD" or "$" or "US$" or "DOLARES" or "DÓLARES")
+            return ("USD", "$");
+
+        if (monedaUpper is "PEN" or "S/" or "SOLES" or "NUEVOS SOLES")
+            return ("PEN", "S/");
+
+        if (string.IsNullOrEmpty(monedaUpper))
+        {
+            if (simboloUpper is "$" or "US$" or "USD")
+                return ("USD", "$");
+
+            if (string.IsNullOrEmpty(simboloUpper) || simboloUpper is "S/" or "PEN")
+                return ("PEN", "S/");
+
+            return (simboloUpper, simboloCrudo);
+        }
+
+        // Conservar monedas desconocidas sin convertirlas silenciosamente a PEN
+        string simboloReal = !string.IsNullOrWhiteSpace(simboloCrudo) &&
+                             !string.Equals(simboloCrudo, "S/", StringComparison.OrdinalIgnoreCase)
+            ? simboloCrudo
+            : monedaUpper;
+        return (monedaUpper, simboloReal);
+    }
+
+    private static int OrdenPrioridadMoneda(string codigoMoneda)
+    {
+        if (string.Equals(codigoMoneda, "PEN", StringComparison.OrdinalIgnoreCase))
+            return 0;
+        if (string.Equals(codigoMoneda, "USD", StringComparison.OrdinalIgnoreCase))
+            return 1;
+        return 2;
+    }
+
+    private static Gasto CrearCopiaPresentacionGasto(Gasto origen)
+    {
+        var (codigo, simbolo) = ResolverMonedaGasto(origen);
+        return new Gasto
+        {
+            Id = origen.Id,
+            UsuarioId = origen.UsuarioId,
+            Descripcion = origen.Descripcion,
+            Monto = origen.Monto,
+            Moneda = codigo,
+            SimboloMoneda = simbolo,
+            Fecha = origen.Fecha,
+            CategoriaGastoId = origen.CategoriaGastoId,
+            Categoria = origen.Categoria,
+            ComprobanteId = origen.ComprobanteId,
+            Comprobante = origen.Comprobante,
+            Estado = origen.Estado,
+            RendicionId = origen.RendicionId,
+            OrigenScanit = origen.OrigenScanit
+        };
+    }
+
+    private void AplicarTotalGastosPorMoneda(IReadOnlyList<Gasto> gastos)
+    {
+        if (gastos.Count == 0)
+        {
+            RestaurarEstiloTotalMontoPorDefecto();
+            return;
+        }
+
+        var acumulados = new Dictionary<string, (string Simbolo, decimal Total)>(StringComparer.OrdinalIgnoreCase);
+        foreach (var gasto in gastos)
+        {
+            var (codigo, simbolo) = ResolverMonedaGasto(gasto);
+            if (acumulados.TryGetValue(codigo, out var actual))
+            {
+                acumulados[codigo] = (actual.Simbolo, actual.Total + gasto.Monto);
+            }
+            else
+            {
+                acumulados[codigo] = (simbolo, gasto.Monto);
+            }
+        }
+
+        var ordenados = acumulados
+            .OrderBy(kv => OrdenPrioridadMoneda(kv.Key))
+            .ThenBy(kv => kv.Key, StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (ordenados.Count == 1)
+        {
+            var unico = ordenados[0].Value;
+            string texto = $"{unico.Simbolo} {unico.Total:N2}";
+            double tamano = texto.Length >= 15
+                ? TamanoFuenteTotalMuyLargoUnaMoneda
+                : (texto.Length >= 12 ? TamanoFuenteTotalLargoUnaMoneda : TamanoFuenteTotalNormal);
+
+            LblTotalMonto.FontSize = tamano;
+            LblTotalMonto.MaxLines = 1;
+            LblTotalMonto.LineBreakMode = LineBreakMode.TailTruncation;
+            LblTotalMonto.Text = texto;
+            return;
+        }
+
+        var lineas = ordenados
+            .Select(kv => $"{kv.Value.Simbolo} {kv.Value.Total:N2}")
+            .ToList();
+        int longitudMaxima = lineas.Max(l => l.Length);
+
+        LblTotalMonto.FontSize = longitudMaxima >= 13
+            ? TamanoFuenteTotalMultimonedaLargo
+            : TamanoFuenteTotalMultimoneda;
+        LblTotalMonto.MaxLines = lineas.Count;
+        LblTotalMonto.LineBreakMode = LineBreakMode.WordWrap;
+        LblTotalMonto.Text = string.Join("\n", lineas);
+    }
+
     private async Task CargarMetricasAsync(long generacion, string uid, long cargaId)
     {
         try
@@ -186,6 +370,24 @@ public partial class Inicio : ContentPage
             if (!EsCargaVigente(generacion, uid, cargaId))
                 return;
 
+            var errorGastos = _gastoServicio.UltimoError;
+            var errorRendiciones = _rendicionServicio.UltimoError;
+            bool huboErrorConsulta = !string.IsNullOrWhiteSpace(errorGastos) ||
+                                     !string.IsNullOrWhiteSpace(errorRendiciones);
+
+            if (huboErrorConsulta)
+            {
+                LimpiarIndicadoresYRecientes();
+                if (EsCargaVigente(generacion, uid, cargaId))
+                {
+                    await DisplayAlertAsync(
+                        "Inicio",
+                        "No se pudo cargar la información actualizada. Intenta nuevamente.",
+                        "Aceptar");
+                }
+                return;
+            }
+
             var gastos = gastosTask.Result
                 .Where(g => string.Equals(g.UsuarioId, uid, StringComparison.Ordinal))
                 .ToList();
@@ -193,15 +395,23 @@ public partial class Inicio : ContentPage
                 .Where(r => string.Equals(r.UsuarioId, uid, StringComparison.Ordinal))
                 .ToList();
 
-            decimal total = gastos.Sum(g => g.Monto);
             int pendientes = gastos.Count(g =>
                 string.Equals(g.Estado, "Pendiente", StringComparison.OrdinalIgnoreCase));
 
-            LblTotalMonto.Text = $"S/ {total:N2}";
+            var recientes = gastos
+                .OrderByDescending(g => g.Fecha)
+                .ThenByDescending(g => g.Id, StringComparer.Ordinal)
+                .Take(CantidadGastosRecientes)
+                .Select(CrearCopiaPresentacionGasto)
+                .ToList();
+
+            if (!EsCargaVigente(generacion, uid, cargaId))
+                return;
+
+            AplicarTotalGastosPorMoneda(gastos);
             LblTotalPendientes.Text = pendientes.ToString();
             LblTotalRendiciones.Text = rendiciones.Count.ToString();
 
-            var recientes = gastos.Take(5).ToList();
             if (recientes.Count > 0)
             {
                 ListaRecientes.ItemsSource = recientes;
@@ -220,15 +430,91 @@ public partial class Inicio : ContentPage
             System.Diagnostics.Debug.WriteLine($"Error al cargar métricas: {ex.Message}");
             if (EsCargaVigente(generacion, uid, cargaId))
             {
-                ListaRecientes.ItemsSource = null;
-                ListaRecientes.IsVisible = false;
-                BorderVacio.IsVisible = true;
+                LimpiarIndicadoresYRecientes();
+                await DisplayAlertAsync(
+                    "Inicio",
+                    "No se pudo cargar la información actualizada. Intenta nuevamente.",
+                    "Aceptar");
+            }
+        }
+    }
+
+    private async Task NavegarALoginSeguroAsync()
+    {
+        try
+        {
+            if (Shell.Current is not null)
+            {
+                Shell.Current.FlyoutIsPresented = false;
+                await Shell.Current.GoToAsync(Rutas.RutaLogin, animate: false);
+                return;
+            }
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[INICIO] Error redirigiendo a Login: {ex.Message}");
+        }
+
+        await DisplayAlertAsync(
+            "Cerrar sesión",
+            "La sesión local se cerró, pero no se pudo redirigir al inicio de sesión. Reinicia la aplicación.",
+            "Aceptar");
+    }
+
+    private async Task NavegarSeguroAsync(string ruta)
+    {
+        if (_navegando || string.IsNullOrWhiteSpace(ruta))
+            return;
+
+        var (generacion, uid) = ObtenerInstantaneaSesion();
+        if (!EsSesionVigente(generacion, uid))
+        {
+            Interlocked.Increment(ref _solicitudCargaId);
+            _generacionSesionActual = generacion;
+            _uidSesionActual = null;
+            LimpiarEstadoVisual();
+            await NavegarALoginSeguroAsync();
+            return;
+        }
+
+        if (Shell.Current is null)
+            return;
+
+        long operacionId = Interlocked.Increment(ref _operacionNavegacionId);
+        _navegando = true;
+        try
+        {
+            await Shell.Current.GoToAsync(ruta, animate: false);
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[INICIO] Error de navegación: {ex.Message}");
+            if (EsSesionVigente(generacion, uid))
+            {
+                await DisplayAlertAsync(
+                    "Navegación",
+                    "No se pudo abrir la pantalla solicitada. Intenta nuevamente.",
+                    "Aceptar");
+            }
+        }
+        finally
+        {
+            if (operacionId == Volatile.Read(ref _operacionNavegacionId))
+            {
+                _navegando = false;
             }
         }
     }
 
     private void OnAbrirMenuTapped(object? sender, TappedEventArgs e)
     {
+        var (generacion, uid) = ObtenerInstantaneaSesion();
+        if (!EsSesionVigente(generacion, uid))
+        {
+            LimpiarEstadoVisual();
+            return;
+        }
+
         if (Shell.Current is not null)
         {
             Shell.Current.FlyoutIsPresented = true;
@@ -237,52 +523,134 @@ public partial class Inicio : ContentPage
 
     private async void OnIrAScanitClicked(object? sender, EventArgs e)
     {
-        if (_navegando) return;
-        _navegando = true;
-        await Shell.Current.GoToAsync(Rutas.RutaScanit, animate: false);
+        await NavegarSeguroAsync(Rutas.RutaScanit);
     }
 
     private async void OnNuevaRendicionClicked(object? sender, EventArgs e)
     {
-        if (_navegando) return;
-        _navegando = true;
-        await Shell.Current.GoToAsync(Rutas.CrearRendicion, animate: false);
+        await NavegarSeguroAsync(Rutas.CrearRendicion);
     }
 
     private async void OnNuevoGastoClicked(object? sender, EventArgs e)
     {
-        if (_navegando) return;
-        _navegando = true;
-        await Shell.Current.GoToAsync(Rutas.CrearGasto, animate: false);
+        await NavegarSeguroAsync(Rutas.CrearGasto);
     }
 
     private async void OnGastoRecienteTapped(object? sender, TappedEventArgs e)
     {
-        if (_navegando) return;
+        if (_navegando)
+            return;
 
-        if (sender is Border border && border.BindingContext is Gasto gasto && !string.IsNullOrWhiteSpace(gasto.Id))
+        if (sender is not Border border ||
+            border.BindingContext is not Gasto gasto ||
+            string.IsNullOrWhiteSpace(gasto.Id))
         {
-            _navegando = true;
-            await Shell.Current.GoToAsync($"{Rutas.DetalleGasto}?id={gasto.Id}", animate: false);
+            return;
         }
+
+        var (generacion, uid) = ObtenerInstantaneaSesion();
+        if (!EsSesionVigente(generacion, uid) ||
+            generacion != _generacionSesionActual ||
+            !string.Equals(uid, _uidSesionActual, StringComparison.Ordinal) ||
+            !string.Equals(gasto.UsuarioId, uid, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        await NavegarSeguroAsync($"{Rutas.DetalleGasto}?id={Uri.EscapeDataString(gasto.Id)}");
     }
 
     private async void OnCerrarSesionClicked(object? sender, EventArgs e)
     {
-        if (_navegando) return;
+        if (_navegando)
+            return;
 
-        bool confirmar = await DisplayAlert("Cerrar Sesión", "¿Estás seguro de que deseas salir?", "Sí, salir", "Cancelar");
-        if (confirmar)
+        long operacionId = Interlocked.Increment(ref _operacionNavegacionId);
+        _navegando = true;
+        try
         {
-            _navegando = true;
-            try
+            var (generacionInicial, uidInicial) = ObtenerInstantaneaSesion();
+            if (!EsSesionVigente(generacionInicial, uidInicial))
             {
-                await _autenticacion.CerrarSesionAsync();
                 Interlocked.Increment(ref _solicitudCargaId);
+                _generacionSesionActual = generacionInicial;
+                _uidSesionActual = null;
                 LimpiarEstadoVisual();
-                await Shell.Current.GoToAsync(Rutas.RutaLogin, animate: false);
+                await NavegarALoginSeguroAsync();
+                return;
             }
-            finally
+
+            bool confirmar = await DisplayAlertAsync(
+                "Cerrar sesión",
+                "¿Estás seguro de que deseas salir?",
+                "Sí, salir",
+                "Cancelar");
+
+            if (!confirmar)
+                return;
+
+            if (!EsSesionVigente(generacionInicial, uidInicial))
+            {
+                if (ObtenerUidValido() is null)
+                {
+                    Interlocked.Increment(ref _solicitudCargaId);
+                    _generacionSesionActual = ObtenerInstantaneaSesion().Generacion;
+                    _uidSesionActual = null;
+                    LimpiarEstadoVisual();
+                    await NavegarALoginSeguroAsync();
+                }
+                return;
+            }
+
+            bool resultado = await _autenticacion.CerrarSesionAsync();
+            bool sesionSigueActiva = ObtenerUidValido() is not null;
+
+            if (sesionSigueActiva)
+            {
+                await DisplayAlertAsync(
+                    "Cerrar sesión",
+                    "No se pudo cerrar la sesión activa. Intenta nuevamente.",
+                    "Aceptar");
+                return;
+            }
+
+            Interlocked.Increment(ref _solicitudCargaId);
+            _generacionSesionActual = ObtenerInstantaneaSesion().Generacion;
+            _uidSesionActual = null;
+            LimpiarEstadoVisual();
+
+            if (!resultado)
+            {
+                await DisplayAlertAsync(
+                    "Cerrar sesión",
+                    "La sesión se cerró en la aplicación, pero no se pudo confirmar la limpieza completa ni el bloqueo persistente de los datos locales de sesión. Reinicia la aplicación e inicia sesión nuevamente.",
+                    "Aceptar");
+            }
+
+            await NavegarALoginSeguroAsync();
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[INICIO] Error al cerrar sesión: {ex.Message}");
+            if (ObtenerUidValido() is null)
+            {
+                Interlocked.Increment(ref _solicitudCargaId);
+                _generacionSesionActual = ObtenerInstantaneaSesion().Generacion;
+                _uidSesionActual = null;
+                LimpiarEstadoVisual();
+                await NavegarALoginSeguroAsync();
+            }
+            else
+            {
+                await DisplayAlertAsync(
+                    "Cerrar sesión",
+                    "Ocurrió un problema al cerrar sesión. Vuelve a intentarlo.",
+                    "Aceptar");
+            }
+        }
+        finally
+        {
+            if (operacionId == Volatile.Read(ref _operacionNavegacionId))
             {
                 _navegando = false;
             }
