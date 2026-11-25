@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using System.Threading;
 using Microsoft.Maui.ApplicationModel;
 using RendiGastos.Navegacion;
 using RendiGastos.Servicios.Autenticacion;
@@ -10,6 +11,8 @@ public partial class MenuLateral : ContentView
 {
     private string _rutaActiva = Rutas.Inicio;
     private Shell? _shellSuscrito;
+    private AutenticacionServicio? _authSuscrito;
+    private long _solicitudPerfilId;
     private bool _navegando;
 
     public MenuLateral()
@@ -24,6 +27,7 @@ public partial class MenuLateral : ContentView
     private async void OnMenuLateralLoaded(object? sender, EventArgs e)
     {
         MostrarVersionMenu();
+        SuscribirAutenticacion();
         await CargarUsuarioActualAsync();
 
         var shellActual = Shell.Current;
@@ -43,6 +47,51 @@ public partial class MenuLateral : ContentView
     private void OnMenuLateralUnloaded(object? sender, EventArgs e)
     {
         DesuscribirShell();
+        DesuscribirAutenticacion();
+    }
+
+    private void SuscribirAutenticacion()
+    {
+        var authConcreto = ObtenerServicioAutenticacion() as AutenticacionServicio
+                           ?? AutenticacionServicio.InstanciaActiva;
+        if (authConcreto is null || ReferenceEquals(_authSuscrito, authConcreto))
+            return;
+
+        DesuscribirAutenticacion();
+        _authSuscrito = authConcreto;
+        _authSuscrito.SesionCambiada += OnSesionCambiada;
+    }
+
+    private void DesuscribirAutenticacion()
+    {
+        if (_authSuscrito is not null)
+        {
+            _authSuscrito.SesionCambiada -= OnSesionCambiada;
+            _authSuscrito = null;
+        }
+    }
+
+    private void OnSesionCambiada()
+    {
+        Interlocked.Increment(ref _solicitudPerfilId);
+
+        MainThread.BeginInvokeOnMainThread(() =>
+        {
+            var auth = ObtenerServicioAutenticacion();
+            var sesionActiva = auth is AutenticacionServicio authConcreto
+                ? authConcreto.TieneSesionValida()
+                : !string.IsNullOrWhiteSpace(auth?.ObtenerUidActual());
+
+            if (!sesionActiva)
+            {
+                MostrarEstadoNeutroUsuario();
+                ActualizarEstadoActivo(Rutas.Inicio);
+            }
+            else
+            {
+                _ = CargarUsuarioActualAsync();
+            }
+        });
     }
 
     private void DesuscribirShell()
@@ -57,6 +106,15 @@ public partial class MenuLateral : ContentView
 
     private void OnShellNavigated(object? sender, ShellNavigatedEventArgs e)
     {
+        var ubicacion = Shell.Current?.CurrentState?.Location?.OriginalString ?? string.Empty;
+        if (ubicacion.Contains(Rutas.Login, StringComparison.OrdinalIgnoreCase))
+        {
+            Interlocked.Increment(ref _solicitudPerfilId);
+            MostrarEstadoNeutroUsuario();
+            ActualizarEstadoActivo(Rutas.Inicio);
+            return;
+        }
+
         SincronizarRutaDesdeShell();
     }
 
@@ -101,14 +159,60 @@ public partial class MenuLateral : ContentView
             ActualizarEstadoActivo(Rutas.Inicio);
     }
 
+    private void MostrarEstadoNeutroUsuario()
+    {
+        LblNombreUsuario.Text = string.Empty;
+        LblNombreUsuario.IsVisible = false;
+        LblCorreoUsuario.Text = "Usuario corporativo";
+        LblInicialUsuario.Text = "U";
+    }
+
     private async Task CargarUsuarioActualAsync()
     {
+        var solicitudId = Interlocked.Increment(ref _solicitudPerfilId);
         try
         {
-            var correo = await SecureStorage.GetAsync("firebase_email");
-            if (string.IsNullOrWhiteSpace(correo))
+            var auth = ObtenerServicioAutenticacion();
+            var authConcreto = auth as AutenticacionServicio ?? AutenticacionServicio.InstanciaActiva;
+            long generacionSesion = 0;
+            string? uidActual;
+
+            if (authConcreto is not null)
             {
-                correo = Preferences.Get("usuario_recordado", string.Empty);
+                (generacionSesion, uidActual) = authConcreto.ObtenerInstantaneaSesion();
+                if (!authConcreto.EsSesionVigente(generacionSesion, uidActual))
+                {
+                    MostrarEstadoNeutroUsuario();
+                    return;
+                }
+            }
+            else
+            {
+                uidActual = auth?.ObtenerUidActual();
+                if (string.IsNullOrWhiteSpace(uidActual))
+                {
+                    MostrarEstadoNeutroUsuario();
+                    return;
+                }
+            }
+
+            var correo = await SecureStorage.GetAsync("firebase_email");
+
+            if (solicitudId != Volatile.Read(ref _solicitudPerfilId))
+                return;
+
+            if (authConcreto is not null)
+            {
+                if (!authConcreto.EsSesionVigente(generacionSesion, uidActual))
+                {
+                    MostrarEstadoNeutroUsuario();
+                    return;
+                }
+            }
+            else if (!string.Equals(auth?.ObtenerUidActual(), uidActual, StringComparison.Ordinal))
+            {
+                MostrarEstadoNeutroUsuario();
+                return;
             }
 
             if (!string.IsNullOrWhiteSpace(correo))
@@ -125,15 +229,15 @@ public partial class MenuLateral : ContentView
             }
             else
             {
-                LblNombreUsuario.Text = string.Empty;
-                LblNombreUsuario.IsVisible = false;
-                LblCorreoUsuario.Text = "Usuario corporativo";
-                LblInicialUsuario.Text = "U";
+                MostrarEstadoNeutroUsuario();
             }
         }
         catch
         {
-            // Ignorar si SecureStorage aún no está disponible
+            if (solicitudId == Volatile.Read(ref _solicitudPerfilId))
+            {
+                MostrarEstadoNeutroUsuario();
+            }
         }
     }
 
@@ -160,7 +264,8 @@ public partial class MenuLateral : ContentView
     private IAutenticacionServicio? ObtenerServicioAutenticacion()
     {
         return Handler?.MauiContext?.Services.GetService<IAutenticacionServicio>()
-               ?? IPlatformApplication.Current?.Services?.GetService<IAutenticacionServicio>();
+               ?? IPlatformApplication.Current?.Services?.GetService<IAutenticacionServicio>()
+               ?? AutenticacionServicio.InstanciaActiva;
     }
 
     private async Task NavegarAsync(string ruta)
@@ -276,6 +381,9 @@ public partial class MenuLateral : ContentView
             }
 
             await authService.CerrarSesionAsync();
+            Interlocked.Increment(ref _solicitudPerfilId);
+            MostrarEstadoNeutroUsuario();
+            ActualizarEstadoActivo(Rutas.Inicio);
             Shell.Current.FlyoutIsPresented = false;
             await Shell.Current.GoToAsync(Rutas.RutaLogin, animate: false);
         }

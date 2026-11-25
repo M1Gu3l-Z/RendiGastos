@@ -25,7 +25,198 @@ public class GastoServicio : IGastoServicio
 
     public string? UltimoError => _ultimoError;
 
-    public Gasto? BorradorScanit { get; set; }
+    private readonly object _borradorSync = new();
+    private Gasto? _borradorScanit;
+    private string? _borradorUid;
+    private long _borradorGeneracionSesion;
+
+    public Gasto? BorradorScanit
+    {
+        get
+        {
+            lock (_borradorSync)
+            {
+                if (_borradorScanit is null)
+                    return null;
+
+                if (_autenticacion is AutenticacionServicio authConcreto)
+                {
+                    if (!authConcreto.EsSesionVigente(_borradorGeneracionSesion, _borradorUid))
+                    {
+                        LimpiarBorradorBloqueado();
+                        return null;
+                    }
+
+                    return _borradorScanit;
+                }
+
+                var uidActual = _autenticacion.ObtenerUidActual();
+                if (string.IsNullOrWhiteSpace(uidActual) ||
+                    string.Equals(uidActual, "usuario_local", StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(_borradorUid, uidActual, StringComparison.Ordinal))
+                {
+                    LimpiarBorradorBloqueado();
+                    return null;
+                }
+
+                return _borradorScanit;
+            }
+        }
+        set
+        {
+            lock (_borradorSync)
+            {
+                if (value is null)
+                {
+                    LimpiarBorradorBloqueado();
+                    return;
+                }
+
+                if (_autenticacion is AutenticacionServicio authConcreto)
+                {
+                    var (generacion, uid) = authConcreto.ObtenerInstantaneaSesion();
+                    if (!authConcreto.EsSesionVigente(generacion, uid))
+                    {
+                        LimpiarBorradorBloqueado();
+                        return;
+                    }
+
+                    _borradorScanit = value;
+                    _borradorUid = uid;
+                    _borradorGeneracionSesion = generacion;
+                    return;
+                }
+
+                var uidActual = _autenticacion.ObtenerUidActual();
+                if (string.IsNullOrWhiteSpace(uidActual) ||
+                    string.Equals(uidActual, "usuario_local", StringComparison.OrdinalIgnoreCase))
+                {
+                    LimpiarBorradorBloqueado();
+                    return;
+                }
+
+                _borradorScanit = value;
+                _borradorUid = uidActual;
+                _borradorGeneracionSesion = 0;
+            }
+        }
+    }
+
+    public bool TryEstablecerBorradorScanit(Gasto? borrador, long generacionEsperada, string? uidEsperado)
+    {
+        if (string.IsNullOrWhiteSpace(uidEsperado) ||
+            string.Equals(uidEsperado, "usuario_local", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        lock (_borradorSync)
+        {
+            if (_autenticacion is AutenticacionServicio authConcreto)
+            {
+                if (!authConcreto.EsSesionVigente(generacionEsperada, uidEsperado))
+                {
+                    return false;
+                }
+
+                if (borrador is null)
+                {
+                    if (_borradorGeneracionSesion == generacionEsperada &&
+                        string.Equals(_borradorUid, uidEsperado, StringComparison.Ordinal))
+                    {
+                        LimpiarBorradorBloqueado();
+                    }
+                    return true;
+                }
+
+                _borradorScanit = borrador;
+                _borradorUid = uidEsperado;
+                _borradorGeneracionSesion = generacionEsperada;
+                return true;
+            }
+
+            var uidActual = _autenticacion.ObtenerUidActual();
+            if (!string.Equals(uidActual, uidEsperado, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            if (borrador is null)
+            {
+                if (string.Equals(_borradorUid, uidEsperado, StringComparison.Ordinal))
+                {
+                    LimpiarBorradorBloqueado();
+                }
+                return true;
+            }
+
+            _borradorScanit = borrador;
+            _borradorUid = uidEsperado;
+            _borradorGeneracionSesion = 0;
+            return true;
+        }
+    }
+
+    public bool TryConsumirBorradorScanit(long generacionEsperada, string? uidEsperado, out Gasto? borrador)
+    {
+        borrador = null;
+        if (string.IsNullOrWhiteSpace(uidEsperado) ||
+            string.Equals(uidEsperado, "usuario_local", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        lock (_borradorSync)
+        {
+            if (_borradorScanit is null)
+                return false;
+
+            if (_autenticacion is AutenticacionServicio authConcreto)
+            {
+                if (!authConcreto.EsSesionVigente(_borradorGeneracionSesion, _borradorUid))
+                {
+                    LimpiarBorradorBloqueado();
+                    return false;
+                }
+
+                if (!authConcreto.EsSesionVigente(generacionEsperada, uidEsperado) ||
+                    _borradorGeneracionSesion != generacionEsperada ||
+                    !string.Equals(_borradorUid, uidEsperado, StringComparison.Ordinal))
+                {
+                    return false;
+                }
+
+                borrador = _borradorScanit;
+                LimpiarBorradorBloqueado();
+                return true;
+            }
+
+            var uidActual = _autenticacion.ObtenerUidActual();
+            if (string.IsNullOrWhiteSpace(uidActual) ||
+                string.Equals(uidActual, "usuario_local", StringComparison.OrdinalIgnoreCase) ||
+                !string.Equals(_borradorUid, uidActual, StringComparison.Ordinal))
+            {
+                LimpiarBorradorBloqueado();
+                return false;
+            }
+
+            if (!string.Equals(uidActual, uidEsperado, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            borrador = _borradorScanit;
+            LimpiarBorradorBloqueado();
+            return true;
+        }
+    }
+
+    private void LimpiarBorradorBloqueado()
+    {
+        _borradorScanit = null;
+        _borradorUid = null;
+        _borradorGeneracionSesion = 0;
+    }
 
     private async Task<string?> ObtenerUidUsuarioActualAsync()
     {
@@ -220,7 +411,29 @@ public class GastoServicio : IGastoServicio
         }
     }
 
-    public async Task<bool> GuardarGastoAsync(Gasto gasto)
+    private bool EsSesionEsperadaVigente(long generacionEsperada, string? uidEsperado)
+    {
+        if (string.IsNullOrWhiteSpace(uidEsperado) ||
+            string.Equals(uidEsperado, "usuario_local", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (_autenticacion is AutenticacionServicio authConcreto)
+        {
+            return authConcreto.EsSesionVigente(generacionEsperada, uidEsperado);
+        }
+
+        return string.Equals(_autenticacion.ObtenerUidActual(), uidEsperado, StringComparison.Ordinal);
+    }
+
+    public Task<bool> GuardarGastoAsync(Gasto gasto) =>
+        GuardarGastoInternoAsync(gasto, generacionEsperada: null, uidEsperado: null);
+
+    public Task<bool> GuardarGastoSiSesionVigenteAsync(Gasto gasto, long generacionEsperada, string? uidEsperado) =>
+        GuardarGastoInternoAsync(gasto, generacionEsperada, uidEsperado);
+
+    private async Task<bool> GuardarGastoInternoAsync(Gasto gasto, long? generacionEsperada, string? uidEsperado)
     {
         if (gasto is null)
             return false;
@@ -228,7 +441,21 @@ public class GastoServicio : IGastoServicio
         try
         {
             _ultimoError = null;
-            var uid = await ObtenerUidUsuarioActualAsync();
+            string? uid;
+            if (generacionEsperada.HasValue)
+            {
+                if (!EsSesionEsperadaVigente(generacionEsperada.Value, uidEsperado))
+                {
+                    _ultimoError = "La sesión cambió o expiró antes de guardar el gasto.";
+                    return false;
+                }
+                uid = uidEsperado;
+            }
+            else
+            {
+                uid = await ObtenerUidUsuarioActualAsync();
+            }
+
             if (string.IsNullOrWhiteSpace(uid))
             {
                 _ultimoError = "No se puede guardar el gasto sin una sesión de usuario válida.";
@@ -280,8 +507,20 @@ public class GastoServicio : IGastoServicio
 
             var categorias = (await ObtenerCategoriasAsync()).ToList();
 
+            if (generacionEsperada.HasValue && !EsSesionEsperadaVigente(generacionEsperada.Value, uid))
+            {
+                _ultimoError = "La sesión cambió o expiró antes de confirmar el guardado del gasto.";
+                return false;
+            }
+
             await _sqlite.EjecutarEnTransaccionAsync(tran =>
             {
+                if (generacionEsperada.HasValue && !EsSesionEsperadaVigente(generacionEsperada.Value, uid))
+                {
+                    throw new ReglaNegocioGastoException(
+                        "La sesión cambió o expiró antes de confirmar el guardado del gasto.");
+                }
+
                 Gasto? gastoExistente = null;
                 if (!string.IsNullOrWhiteSpace(gasto.Id))
                 {
@@ -599,7 +838,13 @@ public class GastoServicio : IGastoServicio
         }
     }
 
-    public async Task<bool> EliminarGastoAsync(string id)
+    public Task<bool> EliminarGastoAsync(string id) =>
+        EliminarGastoInternoAsync(id, generacionEsperada: null, uidEsperado: null);
+
+    public Task<bool> EliminarGastoSiSesionVigenteAsync(string id, long generacionEsperada, string? uidEsperado) =>
+        EliminarGastoInternoAsync(id, generacionEsperada, uidEsperado);
+
+    private async Task<bool> EliminarGastoInternoAsync(string id, long? generacionEsperada, string? uidEsperado)
     {
         if (string.IsNullOrWhiteSpace(id))
             return false;
@@ -607,7 +852,21 @@ public class GastoServicio : IGastoServicio
         try
         {
             _ultimoError = null;
-            var uid = await ObtenerUidUsuarioActualAsync();
+            string? uid;
+            if (generacionEsperada.HasValue)
+            {
+                if (!EsSesionEsperadaVigente(generacionEsperada.Value, uidEsperado))
+                {
+                    _ultimoError = "La sesión cambió o expiró antes de eliminar el gasto.";
+                    return false;
+                }
+                uid = uidEsperado;
+            }
+            else
+            {
+                uid = await ObtenerUidUsuarioActualAsync();
+            }
+
             if (string.IsNullOrWhiteSpace(uid))
             {
                 _ultimoError = "No se puede eliminar el gasto sin una sesión de usuario válida.";
@@ -616,6 +875,12 @@ public class GastoServicio : IGastoServicio
 
             await _sqlite.EjecutarEnTransaccionAsync(tran =>
             {
+                if (generacionEsperada.HasValue && !EsSesionEsperadaVigente(generacionEsperada.Value, uid))
+                {
+                    throw new ReglaNegocioGastoException(
+                        "La sesión cambió o expiró antes de confirmar la eliminación del gasto.");
+                }
+
                 var gasto = tran.Find<Gasto>(id);
                 if (gasto is null || !string.Equals(gasto.UsuarioId, uid, StringComparison.Ordinal))
                 {

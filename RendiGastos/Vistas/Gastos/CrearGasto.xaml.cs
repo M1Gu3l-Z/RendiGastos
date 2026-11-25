@@ -1,4 +1,5 @@
 using System.Globalization;
+using Microsoft.Maui.ApplicationModel;
 using RendiGastos.Modelos.Gastos;
 using RendiGastos.Navegacion;
 using RendiGastos.Servicios.Autenticacion;
@@ -10,6 +11,11 @@ public partial class CrearGasto : ContentPage
 {
     private readonly IGastoServicio _gastoServicio;
     private readonly IAutenticacionServicio _autenticacion;
+    private AutenticacionServicio? _authSuscrito;
+    private long _generacionSesionActual;
+    private string? _uidSesionActual;
+    private long _borradorGeneracionSesion;
+    private string? _borradorUidSesion;
     private bool _navegando = false;
     private List<CategoriaGasto> _categorias = new();
     private Gasto? _borradorCargado;
@@ -32,13 +38,115 @@ public partial class CrearGasto : ContentPage
         InitializeComponent();
         _gastoServicio = gastoServicio ?? throw new ArgumentNullException(nameof(gastoServicio));
         _autenticacion = autenticacion ?? throw new ArgumentNullException(nameof(autenticacion));
+
+        Loaded += OnCrearGastoLoaded;
+        Unloaded += OnCrearGastoUnloaded;
+    }
+
+    private void OnCrearGastoLoaded(object? sender, EventArgs e)
+    {
+        SuscribirCambiosSesion();
+    }
+
+    private void OnCrearGastoUnloaded(object? sender, EventArgs e)
+    {
+        DesuscribirCambiosSesion();
+    }
+
+    private void SuscribirCambiosSesion()
+    {
+        var authConcreto = _autenticacion as AutenticacionServicio ?? AutenticacionServicio.InstanciaActiva;
+        if (authConcreto is null || ReferenceEquals(_authSuscrito, authConcreto))
+            return;
+
+        DesuscribirCambiosSesion();
+        _authSuscrito = authConcreto;
+        _authSuscrito.SesionCambiada += OnSesionCambiada;
+    }
+
+    private void DesuscribirCambiosSesion()
+    {
+        if (_authSuscrito is not null)
+        {
+            _authSuscrito.SesionCambiada -= OnSesionCambiada;
+            _authSuscrito = null;
+        }
+    }
+
+    private (long Generacion, string? Uid) ObtenerInstantaneaSesion()
+    {
+        if (_autenticacion is AutenticacionServicio authConcreto)
+            return authConcreto.ObtenerInstantaneaSesion();
+
+        return (0, _autenticacion.ObtenerUidActual());
+    }
+
+    private bool EsSesionVigente(long generacionEsperada, string? uidEsperado)
+    {
+        if (string.IsNullOrWhiteSpace(uidEsperado) ||
+            string.Equals(uidEsperado, "usuario_local", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (_autenticacion is AutenticacionServicio authConcreto)
+            return authConcreto.EsSesionVigente(generacionEsperada, uidEsperado);
+
+        return string.Equals(_autenticacion.ObtenerUidActual(), uidEsperado, StringComparison.Ordinal);
+    }
+
+    private void OnSesionCambiada()
+    {
+        MainThread.BeginInvokeOnMainThread(() =>
+        {
+            var (generacion, uid) = ObtenerInstantaneaSesion();
+            if (generacion != _generacionSesionActual ||
+                !string.Equals(uid, _uidSesionActual, StringComparison.Ordinal) ||
+                string.IsNullOrWhiteSpace(uid))
+            {
+                _generacionSesionActual = generacion;
+                _uidSesionActual = uid;
+                LimpiarFormularioYBorrador();
+            }
+        });
+    }
+
+    private void LimpiarFormularioYBorrador()
+    {
+        _borradorCargado = null;
+        _borradorGeneracionSesion = 0;
+        _borradorUidSesion = null;
+        _monedaPredeterminada = "PEN";
+        _navegando = false;
+        BannerScanit.IsVisible = false;
+        ErrorBorder.IsVisible = false;
+        LblError.Text = string.Empty;
+        TxtDescripcion.Text = string.Empty;
+        TxtMonto.Text = string.Empty;
+        TxtRuc.Text = string.Empty;
+        TxtSerieNumero.Text = string.Empty;
+        DpFecha.Date = DateTime.Today;
+        LblMontoMoneda.Text = "Importe Total (S/) *";
     }
 
     protected override async void OnAppearing()
     {
         base.OnAppearing();
+        SuscribirCambiosSesion();
         _navegando = false;
         ErrorBorder.IsVisible = false;
+
+        var (generacion, uid) = ObtenerInstantaneaSesion();
+        if (!EsSesionVigente(generacion, uid))
+        {
+            _generacionSesionActual = generacion;
+            _uidSesionActual = null;
+            LimpiarFormularioYBorrador();
+            return;
+        }
+
+        _generacionSesionActual = generacion;
+        _uidSesionActual = uid;
 
         PkTipoComprobante.ItemsSource = TiposComprobante;
         PkTipoComprobante.SelectedIndex = 0;
@@ -46,13 +154,33 @@ public partial class CrearGasto : ContentPage
         PkEstado.ItemsSource = new List<string> { "Pendiente", "Aprobado", "Rechazado" };
         PkEstado.SelectedIndex = 0;
 
-        await CargarCategoriasAsync();
-
-        // Sincronizar si proviene de Scanit 2.0
-        if (_gastoServicio.BorradorScanit is not null)
+        await CargarCategoriasAsync(generacion, uid!);
+        if (!EsSesionVigente(generacion, uid))
         {
-            _borradorCargado = _gastoServicio.BorradorScanit;
-            _gastoServicio.BorradorScanit = null;
+            LimpiarFormularioYBorrador();
+            return;
+        }
+
+        // Consumir borrador Scanit de forma atómica y vinculada a la sesión vigente.
+        Gasto? borrador = null;
+        if (_gastoServicio is GastoServicio gastoServicioConcreto)
+        {
+            gastoServicioConcreto.TryConsumirBorradorScanit(generacion, uid, out borrador);
+        }
+        else
+        {
+            borrador = _gastoServicio.BorradorScanit;
+            if (borrador is not null)
+            {
+                _gastoServicio.BorradorScanit = null;
+            }
+        }
+
+        if (borrador is not null)
+        {
+            _borradorCargado = borrador;
+            _borradorGeneracionSesion = generacion;
+            _borradorUidSesion = uid;
 
             BannerScanit.IsVisible = true;
             TxtDescripcion.Text = _borradorCargado.Descripcion;
@@ -85,22 +213,15 @@ public partial class CrearGasto : ContentPage
         }
         else
         {
-            _borradorCargado = null;
-            BannerScanit.IsVisible = false;
-            TxtDescripcion.Text = string.Empty;
-            TxtMonto.Text = string.Empty;
-            TxtRuc.Text = string.Empty;
-            TxtSerieNumero.Text = string.Empty;
-            DpFecha.Date = DateTime.Today;
+            LimpiarFormularioYBorrador();
 
             // Aplicar preferencias del usuario como valores iniciales (solo gasto nuevo, sin borrador Scanit)
-            AplicarPreferenciasUsuario();
+            AplicarPreferenciasUsuario(uid!);
         }
     }
 
-    private void AplicarPreferenciasUsuario()
+    private void AplicarPreferenciasUsuario(string uid)
     {
-        var uid = _autenticacion.ObtenerUidActual();
         if (string.IsNullOrWhiteSpace(uid) ||
             string.Equals(uid, "usuario_local", StringComparison.OrdinalIgnoreCase))
         {
@@ -112,6 +233,10 @@ public partial class CrearGasto : ContentPage
         if (monedaGuardada == "PEN" || monedaGuardada == "USD")
         {
             _monedaPredeterminada = monedaGuardada;
+        }
+        else
+        {
+            _monedaPredeterminada = "PEN";
         }
 
         var simbolo = SimboloDeMoneda(_monedaPredeterminada);
@@ -130,11 +255,15 @@ public partial class CrearGasto : ContentPage
         }
     }
 
-    private async Task CargarCategoriasAsync()
+    private async Task CargarCategoriasAsync(long generacion, string uid)
     {
         try
         {
-            _categorias = (await _gastoServicio.ObtenerCategoriasAsync()).ToList();
+            var categorias = (await _gastoServicio.ObtenerCategoriasAsync()).ToList();
+            if (!EsSesionVigente(generacion, uid))
+                return;
+
+            _categorias = categorias;
 
             if (_categorias.Count > 0)
             {
@@ -154,6 +283,23 @@ public partial class CrearGasto : ContentPage
     private async void OnGuardarClicked(object? sender, EventArgs e)
     {
         if (_navegando) return;
+
+        var (generacion, uid) = ObtenerInstantaneaSesion();
+        if (!EsSesionVigente(generacion, uid))
+        {
+            LimpiarFormularioYBorrador();
+            MostrarError("Tu sesión expiró, inicia sesión de nuevo.");
+            return;
+        }
+
+        if (_borradorCargado is not null &&
+            (_borradorGeneracionSesion != generacion ||
+             !string.Equals(_borradorUidSesion, uid, StringComparison.Ordinal)))
+        {
+            LimpiarFormularioYBorrador();
+            MostrarError("Tu sesión cambió; vuelve a ingresar los datos del gasto.");
+            return;
+        }
 
         string descripcion = TxtDescripcion.Text?.Trim() ?? string.Empty;
         string montoTexto = (TxtMonto.Text?.Trim() ?? string.Empty).Replace(',', '.');
@@ -175,64 +321,88 @@ public partial class CrearGasto : ContentPage
             : new CategoriaGasto { Id = "cat_servicios", Nombre = "Servicios y Otros" };
 
         _navegando = true;
-
-        decimal subtotal = Math.Round(monto / 1.18m, 2);
-        decimal igv = Math.Round(monto - subtotal, 2);
-
-        var comprobante = _borradorCargado?.Comprobante ?? new Comprobante
+        try
         {
-            Id = Guid.NewGuid().ToString("N")
-        };
+            decimal subtotal = Math.Round(monto / 1.18m, 2);
+            decimal igv = Math.Round(monto - subtotal, 2);
 
-        comprobante.TipoComprobante = PkTipoComprobante.SelectedItem?.ToString() ?? "Factura Electrónica";
-        comprobante.RucEmisor = TxtRuc.Text?.Trim() ?? string.Empty;
-        comprobante.SerieNumero = TxtSerieNumero.Text?.Trim() ?? string.Empty;
-        comprobante.RazonSocialEmisor = descripcion;
-        comprobante.FechaEmision = DpFecha.Date ?? DateTime.Today;
-        comprobante.Subtotal = subtotal;
-        comprobante.Igv = igv;
-        comprobante.Total = monto;
-
-        // Aplicar moneda predeterminada del usuario solo en gastos nuevos (sin borrador Scanit).
-        // No se modifican gastos existentes ni se convierten importes.
-        if (_borradorCargado is null)
-        {
-            comprobante.Moneda = _monedaPredeterminada;
-            comprobante.SimboloMoneda = SimboloDeMoneda(_monedaPredeterminada);
-        }
-
-        var nuevoGasto = new Gasto
-        {
-            Descripcion = descripcion,
-            Monto = monto,
-            Moneda = comprobante.Moneda,
-            SimboloMoneda = comprobante.SimboloMoneda,
-            Fecha = DpFecha.Date ?? DateTime.Now,
-            Estado = PkEstado.SelectedItem?.ToString() ?? "Pendiente",
-            CategoriaGastoId = categoriaSeleccionada.Id,
-            Categoria = categoriaSeleccionada,
-            ComprobanteId = comprobante.Id,
-            Comprobante = comprobante,
-            OrigenScanit = _borradorCargado?.OrigenScanit ?? false
-        };
-
-        bool guardado = await _gastoServicio.GuardarGastoAsync(nuevoGasto);
-
-        if (guardado)
-        {
-            await DisplayAlert("Éxito", "Gasto registrado correctamente en RendiGastos.", "Aceptar");
-            await Task.Delay(80);
-            await Shell.Current.GoToAsync("..", animate: false);
-        }
-        else
-        {
-            var mensajeError = _gastoServicio.UltimoError ?? "No se pudo registrar el gasto. Intenta nuevamente.";
-            if (mensajeError.Contains("401", StringComparison.OrdinalIgnoreCase) ||
-                mensajeError.Contains("sesión", StringComparison.OrdinalIgnoreCase))
+            var comprobante = _borradorCargado?.Comprobante ?? new Comprobante
             {
-                mensajeError = "Tu sesión expiró, inicia sesión de nuevo.";
+                Id = Guid.NewGuid().ToString("N")
+            };
+
+            comprobante.TipoComprobante = PkTipoComprobante.SelectedItem?.ToString() ?? "Factura Electrónica";
+            comprobante.RucEmisor = TxtRuc.Text?.Trim() ?? string.Empty;
+            comprobante.SerieNumero = TxtSerieNumero.Text?.Trim() ?? string.Empty;
+            comprobante.RazonSocialEmisor = descripcion;
+            comprobante.FechaEmision = DpFecha.Date ?? DateTime.Today;
+            comprobante.Subtotal = subtotal;
+            comprobante.Igv = igv;
+            comprobante.Total = monto;
+
+            // Aplicar moneda predeterminada del usuario solo en gastos nuevos (sin borrador Scanit).
+            // No se modifican gastos existentes ni se convierten importes.
+            if (_borradorCargado is null)
+            {
+                comprobante.Moneda = _monedaPredeterminada;
+                comprobante.SimboloMoneda = SimboloDeMoneda(_monedaPredeterminada);
             }
-            MostrarError(mensajeError);
+
+            var nuevoGasto = new Gasto
+            {
+                Descripcion = descripcion,
+                Monto = monto,
+                Moneda = comprobante.Moneda,
+                SimboloMoneda = comprobante.SimboloMoneda,
+                Fecha = DpFecha.Date ?? DateTime.Now,
+                Estado = PkEstado.SelectedItem?.ToString() ?? "Pendiente",
+                CategoriaGastoId = categoriaSeleccionada.Id,
+                Categoria = categoriaSeleccionada,
+                ComprobanteId = comprobante.Id,
+                Comprobante = comprobante,
+                OrigenScanit = _borradorCargado?.OrigenScanit ?? false
+            };
+
+            bool guardado = _gastoServicio is GastoServicio gastoServicioConcreto
+                ? await gastoServicioConcreto.GuardarGastoSiSesionVigenteAsync(nuevoGasto, generacion, uid)
+                : await _gastoServicio.GuardarGastoAsync(nuevoGasto);
+
+            if (!EsSesionVigente(generacion, uid))
+            {
+                LimpiarFormularioYBorrador();
+                return;
+            }
+
+            if (guardado)
+            {
+                _borradorCargado = null;
+                _borradorGeneracionSesion = 0;
+                _borradorUidSesion = null;
+                await DisplayAlertAsync("Éxito", "Gasto registrado correctamente en RendiGastos.", "Aceptar");
+                if (!EsSesionVigente(generacion, uid))
+                {
+                    LimpiarFormularioYBorrador();
+                    return;
+                }
+                await Task.Delay(80);
+                if (EsSesionVigente(generacion, uid) && Shell.Current is not null)
+                {
+                    await Shell.Current.GoToAsync("..", animate: false);
+                }
+            }
+            else
+            {
+                var mensajeError = _gastoServicio.UltimoError ?? "No se pudo registrar el gasto. Intenta nuevamente.";
+                if (mensajeError.Contains("401", StringComparison.OrdinalIgnoreCase) ||
+                    mensajeError.Contains("sesión", StringComparison.OrdinalIgnoreCase))
+                {
+                    mensajeError = "Tu sesión expiró, inicia sesión de nuevo.";
+                }
+                MostrarError(mensajeError);
+            }
+        }
+        finally
+        {
             _navegando = false;
         }
     }

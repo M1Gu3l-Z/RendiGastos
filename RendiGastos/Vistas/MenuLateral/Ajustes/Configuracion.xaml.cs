@@ -1,3 +1,4 @@
+using Microsoft.Maui.ApplicationModel;
 using RendiGastos.Navegacion;
 using RendiGastos.Servicios.Autenticacion;
 using RendiGastos.Servicios.Gastos;
@@ -8,6 +9,10 @@ namespace RendiGastos.Vistas.MenuLateral.Ajustes;
 public partial class Configuracion : ContentPage
 {
     private readonly IAutenticacionServicio _autenticacion;
+    private AutenticacionServicio? _authSuscrito;
+    private long _generacionSesionActual;
+    private string? _uidSesionActual;
+    private long _generacionInvalidada;
     private bool _ocupado;
     private bool _sesionInvalidada;
 
@@ -16,6 +21,126 @@ public partial class Configuracion : ContentPage
         InitializeComponent();
         _autenticacion = autenticacion ?? throw new ArgumentNullException(nameof(autenticacion));
         ArgumentNullException.ThrowIfNull(gastoServicio);
+
+        Loaded += OnConfiguracionLoaded;
+        Unloaded += OnConfiguracionUnloaded;
+        SincronizarEstadoSesion();
+    }
+
+    private void OnConfiguracionLoaded(object? sender, EventArgs e)
+    {
+        SuscribirCambiosSesion();
+        SincronizarEstadoSesion();
+    }
+
+    private void OnConfiguracionUnloaded(object? sender, EventArgs e)
+    {
+        DesuscribirCambiosSesion();
+    }
+
+    protected override void OnAppearing()
+    {
+        base.OnAppearing();
+        SuscribirCambiosSesion();
+        SincronizarEstadoSesion();
+    }
+
+    private void SuscribirCambiosSesion()
+    {
+        var authConcreto = _autenticacion as AutenticacionServicio ?? AutenticacionServicio.InstanciaActiva;
+        if (authConcreto is null || ReferenceEquals(_authSuscrito, authConcreto))
+            return;
+
+        DesuscribirCambiosSesion();
+        _authSuscrito = authConcreto;
+        _authSuscrito.SesionCambiada += OnSesionCambiada;
+    }
+
+    private void DesuscribirCambiosSesion()
+    {
+        if (_authSuscrito is not null)
+        {
+            _authSuscrito.SesionCambiada -= OnSesionCambiada;
+            _authSuscrito = null;
+        }
+    }
+
+    private void OnSesionCambiada()
+    {
+        MainThread.BeginInvokeOnMainThread(() =>
+        {
+            SincronizarEstadoSesion();
+        });
+    }
+
+    private (long Generacion, string? Uid) ObtenerInstantaneaSesion()
+    {
+        if (_autenticacion is AutenticacionServicio authConcreto)
+            return authConcreto.ObtenerInstantaneaSesion();
+
+        return (0, ObtenerUidValido());
+    }
+
+    private bool EsSesionVigente(long generacionEsperada, string? uidEsperado)
+    {
+        if (string.IsNullOrWhiteSpace(uidEsperado))
+            return false;
+
+        if (_autenticacion is AutenticacionServicio authConcreto)
+            return authConcreto.EsSesionVigente(generacionEsperada, uidEsperado);
+
+        return string.Equals(ObtenerUidValido(), uidEsperado, StringComparison.Ordinal);
+    }
+
+    private void MarcarSesionInvalidadaLocal(long generacion)
+    {
+        _sesionInvalidada = true;
+        _uidSesionActual = null;
+        _generacionSesionActual = generacion;
+        if (generacion > _generacionInvalidada)
+        {
+            _generacionInvalidada = generacion;
+        }
+    }
+
+    private bool SincronizarEstadoSesion()
+    {
+        var (generacion, uid) = ObtenerInstantaneaSesion();
+
+        if (_autenticacion is AutenticacionServicio authConcreto)
+        {
+            if (!authConcreto.EsSesionVigente(generacion, uid))
+            {
+                MarcarSesionInvalidadaLocal(generacion);
+                return false;
+            }
+
+            if (_sesionInvalidada && generacion <= _generacionInvalidada)
+            {
+                return false;
+            }
+
+            _generacionSesionActual = generacion;
+            _uidSesionActual = uid;
+            _sesionInvalidada = false;
+            return true;
+        }
+
+        if (string.IsNullOrWhiteSpace(uid))
+        {
+            _sesionInvalidada = true;
+            _uidSesionActual = null;
+            return false;
+        }
+
+        if (_sesionInvalidada && string.Equals(_uidSesionActual, uid, StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        _uidSesionActual = uid;
+        _sesionInvalidada = false;
+        return true;
     }
 
     private string? ObtenerUidValido()
@@ -62,9 +187,8 @@ public partial class Configuracion : ContentPage
         _ocupado = true;
         try
         {
-            if (_sesionInvalidada || ObtenerUidValido() is null)
+            if (!SincronizarEstadoSesion())
             {
-                _sesionInvalidada = true;
                 await DisplayAlertAsync("Cuenta", "Inicia sesión para administrar tu cuenta.", "Aceptar");
                 await NavegarALoginSeguroAsync();
                 return;
@@ -77,9 +201,8 @@ public partial class Configuracion : ContentPage
         }
         catch
         {
-            if (_sesionInvalidada || ObtenerUidValido() is null)
+            if (!SincronizarEstadoSesion())
             {
-                _sesionInvalidada = true;
                 await NavegarALoginSeguroAsync();
             }
             else
@@ -105,9 +228,8 @@ public partial class Configuracion : ContentPage
         _ocupado = true;
         try
         {
-            if (_sesionInvalidada || ObtenerUidValido() is null)
+            if (!SincronizarEstadoSesion())
             {
-                _sesionInvalidada = true;
                 await NavegarALoginSeguroAsync();
                 return;
             }
@@ -138,12 +260,13 @@ public partial class Configuracion : ContentPage
         _ocupado = true;
         try
         {
-            if (_sesionInvalidada || ObtenerUidValido() is null)
+            if (!SincronizarEstadoSesion())
             {
-                _sesionInvalidada = true;
                 await NavegarALoginSeguroAsync();
                 return;
             }
+
+            var (generacionInicial, uidInicial) = ObtenerInstantaneaSesion();
 
             bool confirmar = await DisplayAlertAsync(
                 "Cerrar sesión",
@@ -153,6 +276,15 @@ public partial class Configuracion : ContentPage
 
             if (!confirmar)
                 return;
+
+            if (!EsSesionVigente(generacionInicial, uidInicial))
+            {
+                if (!SincronizarEstadoSesion())
+                {
+                    await NavegarALoginSeguroAsync();
+                }
+                return;
+            }
 
             bool resultado = await _autenticacion.CerrarSesionAsync();
             bool sesionSigueActiva = ObtenerUidValido() is not null;
@@ -166,7 +298,7 @@ public partial class Configuracion : ContentPage
                 return;
             }
 
-            _sesionInvalidada = true;
+            MarcarSesionInvalidadaLocal(ObtenerInstantaneaSesion().Generacion);
             if (!resultado)
             {
                 await DisplayAlertAsync(
@@ -179,9 +311,8 @@ public partial class Configuracion : ContentPage
         }
         catch
         {
-            if (ObtenerUidValido() is null)
+            if (!SincronizarEstadoSesion())
             {
-                _sesionInvalidada = true;
                 await NavegarALoginSeguroAsync();
             }
             else
@@ -206,9 +337,8 @@ public partial class Configuracion : ContentPage
         _ocupado = true;
         try
         {
-            if (_sesionInvalidada || ObtenerUidValido() is null)
+            if (!SincronizarEstadoSesion())
             {
-                _sesionInvalidada = true;
                 await NavegarALoginSeguroAsync();
                 return;
             }
@@ -229,5 +359,5 @@ public partial class Configuracion : ContentPage
         }
     }
 
-    protected override bool OnBackButtonPressed() => _ocupado || _sesionInvalidada || base.OnBackButtonPressed();
+    protected override bool OnBackButtonPressed() => _ocupado || !SincronizarEstadoSesion() || base.OnBackButtonPressed();
 }

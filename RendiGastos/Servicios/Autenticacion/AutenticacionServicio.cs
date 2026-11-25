@@ -1,9 +1,12 @@
 using System.Globalization;
+using System.Threading;
 using RendiGastos.Modelos.Gastos;
 using RendiGastos.Modelos.Rendiciones;
 using RendiGastos.Modelos.Usuario;
+using RendiGastos.Scanit.Interfaces;
 using RendiGastos.Servicios.BaseDatos;
 using RendiGastos.Servicios.Firebase;
+using RendiGastos.Servicios.Gastos;
 
 namespace RendiGastos.Servicios.Autenticacion;
 
@@ -35,12 +38,28 @@ public class AutenticacionServicio : IAutenticacionServicio
         NoVerificable
     }
 
+    private readonly object _estadoSesionSync = new();
     private string? _uidActual;
     private bool _sesionValida;
     private DateTime _ultimaValidacionOnlineUtc;
     private bool _limpiezaTokensRealizada;
+    private long _generacionSesion;
+    private long _ultimaGeneracionNotificada;
 
     public static AutenticacionServicio? InstanciaActiva { get; private set; }
+
+    public long GeneracionSesion
+    {
+        get
+        {
+            lock (_estadoSesionSync)
+            {
+                return _generacionSesion;
+            }
+        }
+    }
+
+    public event Action? SesionCambiada;
 
     public AutenticacionServicio(SqliteServicio? sqlite = null, FirebaseConexion? firebase = null)
     {
@@ -49,7 +68,7 @@ public class AutenticacionServicio : IAutenticacionServicio
         InstanciaActiva = this;
     }
 
-    public bool TieneSesionValida()
+    private bool TieneSesionValidaBloqueado()
     {
         if (!_sesionValida ||
             string.IsNullOrWhiteSpace(_uidActual) ||
@@ -66,18 +85,48 @@ public class AutenticacionServicio : IAutenticacionServicio
         return (DateTime.UtcNow - _ultimaValidacionOnlineUtc) <= TimeSpan.FromDays(MaxDiasOffline);
     }
 
+    public bool TieneSesionValida()
+    {
+        lock (_estadoSesionSync)
+        {
+            return TieneSesionValidaBloqueado();
+        }
+    }
+
     public string? ObtenerUidActual()
     {
-        if (TieneSesionValida())
+        lock (_estadoSesionSync)
         {
-            return _uidActual;
+            return TieneSesionValidaBloqueado() ? _uidActual : null;
+        }
+    }
+
+    public (long Generacion, string? Uid) ObtenerInstantaneaSesion()
+    {
+        lock (_estadoSesionSync)
+        {
+            return (_generacionSesion, TieneSesionValidaBloqueado() ? _uidActual : null);
+        }
+    }
+
+    public bool EsSesionVigente(long generacionEsperada, string? uidEsperado)
+    {
+        if (generacionEsperada <= 0 || string.IsNullOrWhiteSpace(uidEsperado))
+        {
+            return false;
         }
 
-        return null;
+        lock (_estadoSesionSync)
+        {
+            return _generacionSesion == generacionEsperada &&
+                   TieneSesionValidaBloqueado() &&
+                   string.Equals(_uidActual, uidEsperado, StringComparison.Ordinal);
+        }
     }
 
     public async Task<UsuarioLocal?> IniciarSesionAsync(string correo, string contrasena)
     {
+        long generacionANotificar = 0;
         await _edicionCuenta.WaitAsync();
         try
         {
@@ -90,12 +139,14 @@ public class AutenticacionServicio : IAutenticacionServicio
                 return null;
             }
 
+            // 1. Invalidar inmediatamente cualquier sesión anterior y limpiar estado temporal
+            // antes de persistir la nueva sesión.
+            generacionANotificar = InvalidarEstadoEnMemoriaYLimpiarTemporal();
+
+            // 2. Persistir completamente la nueva sesión y sus datos de perfil antes de publicarla.
             var ahoraUtc = DateTime.UtcNow;
             _firebase.EstablecerTokens(idToken, refreshToken);
             _firebase.EstablecerLocalId(localId);
-            _uidActual = localId;
-            _ultimaValidacionOnlineUtc = ahoraUtc;
-            _sesionValida = true;
 
             var expiracion = CalcularExpiracion(expiresIn);
             var sesionGuardada = await GuardarSesionAsync(correo, localId, idToken, refreshToken, expiresIn, ahoraUtc);
@@ -119,11 +170,18 @@ public class AutenticacionServicio : IAutenticacionServicio
             {
                 MarcarSesionInvalidada(false);
             }
+
+            // 3. Publicar la nueva sesión como disponible una vez completada la persistencia.
+            generacionANotificar = PublicarSesionActivaYLimpiarTemporal(localId, ahoraUtc, forzarNuevaGeneracion: true);
             return usuarioLocal;
         }
         finally
         {
             _edicionCuenta.Release();
+            if (generacionANotificar > 0)
+            {
+                NotificarCambioSesion(generacionANotificar);
+            }
         }
     }
 
@@ -190,6 +248,7 @@ public class AutenticacionServicio : IAutenticacionServicio
         nombre = nombre.Trim();
         if (nombre.Length < 2 || nombre.Length > 100 || nombre.Any(char.IsControl))
             return (false, "Ingresa un nombre entre 2 y 100 caracteres.");
+        long generacionANotificar = 0;
         await _edicionCuenta.WaitAsync();
         try
         {
@@ -224,7 +283,8 @@ public class AutenticacionServicio : IAutenticacionServicio
             catch (Exception ex)
             {
                 System.Diagnostics.Debug.WriteLine($"[AUTENTICACION] Nombre actualizado remotamente, pero fallo la persistencia local de tokens ({ex.GetType().Name}).");
-                var limpiezaOk = await CerrarSesionInternoAsync();
+                var (limpiezaOk, genInvalidada) = await CerrarSesionInternoAsync();
+                generacionANotificar = genInvalidada;
                 return (true, limpiezaOk
                     ? "Nombre actualizado, pero no se pudo conservar la sesión local. Inicia sesión nuevamente."
                     : "Nombre actualizado, pero no se pudo conservar ni confirmar la limpieza completa de la sesión local. Reinicia la aplicación e inicia sesión nuevamente.");
@@ -232,7 +292,14 @@ public class AutenticacionServicio : IAutenticacionServicio
 
             return (true, "Nombre actualizado.");
         }
-        finally { _edicionCuenta.Release(); }
+        finally
+        {
+            _edicionCuenta.Release();
+            if (generacionANotificar > 0)
+            {
+                NotificarCambioSesion(generacionANotificar);
+            }
+        }
     }
 
     public async Task<(bool exito, string mensaje)> CambiarContrasenaAsync(string actual, string nueva)
@@ -240,6 +307,7 @@ public class AutenticacionServicio : IAutenticacionServicio
         if (string.IsNullOrWhiteSpace(actual)) return (false, "Ingresa tu contraseña actual.");
         if (string.IsNullOrWhiteSpace(nueva) || nueva.Length < 6) return (false, "La nueva contraseña debe tener al menos 6 caracteres.");
         if (actual == nueva) return (false, "La nueva contraseña debe ser diferente de la actual.");
+        long generacionANotificar = 0;
         await _edicionCuenta.WaitAsync();
         try
         {
@@ -258,7 +326,8 @@ public class AutenticacionServicio : IAutenticacionServicio
             {
                 if (verificacion.UltimaActualizacionResultadoIncierto)
                 {
-                    var limpiezaOk = await CerrarSesionInternoAsync();
+                    var (limpiezaOk, genInvalidada) = await CerrarSesionInternoAsync();
+                    generacionANotificar = genInvalidada;
                     return (false, limpiezaOk
                         ? "No se pudo confirmar si la contraseña se actualizó por un problema de conexión. Por seguridad se cerró la sesión local; inicia sesión nuevamente para verificar."
                         : "No se pudo confirmar si la contraseña se actualizó y no se pudo confirmar la limpieza completa de la sesión local. Reinicia la aplicación e inicia sesión nuevamente.");
@@ -268,7 +337,8 @@ public class AutenticacionServicio : IAutenticacionServicio
 
             if (string.IsNullOrEmpty(verificacion.IdToken) || string.IsNullOrEmpty(verificacion.RefreshToken))
             {
-                var limpiezaOk = await CerrarSesionInternoAsync();
+                var (limpiezaOk, genInvalidada) = await CerrarSesionInternoAsync();
+                generacionANotificar = genInvalidada;
                 return (true, limpiezaOk
                     ? "Contraseña actualizada. No se pudo obtener una nueva sesión; inicia sesión nuevamente."
                     : "Contraseña actualizada, pero no se pudo obtener una nueva sesión ni confirmar la limpieza completa de la sesión local. Reinicia la aplicación e inicia sesión nuevamente.");
@@ -282,14 +352,22 @@ public class AutenticacionServicio : IAutenticacionServicio
             catch (Exception ex)
             {
                 System.Diagnostics.Debug.WriteLine($"[AUTENTICACION] Contrasena actualizada remotamente, pero fallo la persistencia local de tokens ({ex.GetType().Name}).");
-                var limpiezaOk = await CerrarSesionInternoAsync();
+                var (limpiezaOk, genInvalidada) = await CerrarSesionInternoAsync();
+                generacionANotificar = genInvalidada;
                 return (true, limpiezaOk
                     ? "Contraseña actualizada. No se pudo guardar la sesión local; inicia sesión nuevamente."
                     : "Contraseña actualizada, pero no se pudo guardar ni confirmar la limpieza completa de la sesión local. Reinicia la aplicación e inicia sesión nuevamente.");
             }
             return (true, "Contraseña actualizada.");
         }
-        finally { _edicionCuenta.Release(); }
+        finally
+        {
+            _edicionCuenta.Release();
+            if (generacionANotificar > 0)
+            {
+                NotificarCambioSesion(generacionANotificar);
+            }
+        }
     }
 
     private static string TraducirErrorReautenticacion(string? mensaje)
@@ -322,27 +400,37 @@ public class AutenticacionServicio : IAutenticacionServicio
         await SecureStorage.SetAsync(KeyIdToken, _firebase.IdToken);
         await SecureStorage.SetAsync(KeyRefreshToken, _firebase.RefreshToken);
         await SecureStorage.SetAsync(KeyExpiration, DateTime.UtcNow.AddHours(1).ToString("O"));
-        _ultimaValidacionOnlineUtc = DateTime.UtcNow;
-        await SecureStorage.SetAsync(KeyUltimaValidacionOnline, _ultimaValidacionOnlineUtc.ToString("O"));
+        var ahoraUtc = DateTime.UtcNow;
+        lock (_estadoSesionSync)
+        {
+            _ultimaValidacionOnlineUtc = ahoraUtc;
+        }
+        await SecureStorage.SetAsync(KeyUltimaValidacionOnline, ahoraUtc.ToString("O"));
     }
+
     public async Task<bool> CerrarSesionAsync()
     {
+        long generacionANotificar = 0;
         await _edicionCuenta.WaitAsync();
         try
         {
-            return await CerrarSesionInternoAsync();
+            var (exito, genInvalidada) = await CerrarSesionInternoAsync();
+            generacionANotificar = genInvalidada;
+            return exito;
         }
         finally
         {
             _edicionCuenta.Release();
+            if (generacionANotificar > 0)
+            {
+                NotificarCambioSesion(generacionANotificar);
+            }
         }
     }
 
-    private async Task<bool> CerrarSesionInternoAsync()
+    private async Task<(bool exito, long generacionInvalidada)> CerrarSesionInternoAsync()
     {
-        _uidActual = null;
-        _sesionValida = false;
-        _ultimaValidacionOnlineUtc = default;
+        var generacionInvalidada = InvalidarEstadoEnMemoriaYLimpiarTemporal();
 
         bool marcaOk = MarcarSesionInvalidada(true);
 
@@ -379,7 +467,113 @@ public class AutenticacionServicio : IAutenticacionServicio
             System.Diagnostics.Debug.WriteLine($"[AUTENTICACION] Error inesperado cerrando sesion en SQLite ({ex.GetType().Name}).");
         }
 
-        return marcaOk && resultadoFirebase && limpiezaSeguraOk && cierreSqliteOk;
+        return (marcaOk && resultadoFirebase && limpiezaSeguraOk && cierreSqliteOk, generacionInvalidada);
+    }
+
+    private long InvalidarEstadoEnMemoriaYLimpiarTemporal(DateTime? ultimaValidacionPreservada = null)
+    {
+        long nuevaGeneracion;
+        lock (_estadoSesionSync)
+        {
+            _uidActual = null;
+            _sesionValida = false;
+            _ultimaValidacionOnlineUtc = ultimaValidacionPreservada ?? default;
+            _generacionSesion++;
+            nuevaGeneracion = _generacionSesion;
+        }
+
+        LimpiarEstadosTemporalesEnMemoria();
+        return nuevaGeneracion;
+    }
+
+    private long PublicarSesionActivaYLimpiarTemporal(string uid, DateTime ultimaValidacionUtc, bool forzarNuevaGeneracion)
+    {
+        long generacionPublicada = 0;
+        bool cambio;
+        lock (_estadoSesionSync)
+        {
+            cambio = forzarNuevaGeneracion ||
+                     !_sesionValida ||
+                     !string.Equals(_uidActual, uid, StringComparison.Ordinal);
+
+            _uidActual = uid;
+            _ultimaValidacionOnlineUtc = ultimaValidacionUtc;
+            _sesionValida = true;
+
+            if (cambio)
+            {
+                _generacionSesion++;
+                generacionPublicada = _generacionSesion;
+            }
+        }
+
+        if (cambio)
+        {
+            LimpiarEstadosTemporalesEnMemoria();
+        }
+
+        return generacionPublicada;
+    }
+
+    private static void LimpiarEstadosTemporalesEnMemoria()
+    {
+        var services = IPlatformApplication.Current?.Services;
+        if (services is null)
+            return;
+
+        try
+        {
+            var gastoServicio = services.GetService<IGastoServicio>();
+            if (gastoServicio is not null)
+            {
+                gastoServicio.BorradorScanit = null;
+            }
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[AUTENTICACION] Error limpiando BorradorScanit ({ex.GetType().Name}).");
+        }
+
+        try
+        {
+            services.GetService<IOcrLayoutCache>()?.Clear();
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[AUTENTICACION] Error limpiando OcrLayoutCache ({ex.GetType().Name}).");
+        }
+    }
+
+    private void NotificarCambioSesion(long generacionEvento)
+    {
+        if (generacionEvento <= 0)
+            return;
+
+        while (true)
+        {
+            long previa = Volatile.Read(ref _ultimaGeneracionNotificada);
+            if (generacionEvento <= previa)
+                return;
+
+            if (Interlocked.CompareExchange(ref _ultimaGeneracionNotificada, generacionEvento, previa) == previa)
+                break;
+        }
+
+        var handlers = SesionCambiada;
+        if (handlers is null)
+            return;
+
+        foreach (var d in handlers.GetInvocationList())
+        {
+            try
+            {
+                ((Action)d)();
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"[AUTENTICACION] Error en suscriptor de SesionCambiada ({ex.GetType().Name}).");
+            }
+        }
     }
 
     private static bool MarcarSesionInvalidada(bool invalidada)
@@ -419,15 +613,14 @@ public class AutenticacionServicio : IAutenticacionServicio
 
     public async Task<UsuarioLocal?> RestaurarSesionAsync()
     {
+        long generacionANotificar = 0;
         await _edicionCuenta.WaitAsync();
         try
         {
             var estadoMarca = EvaluarMarcaInvalidacion();
             if (estadoMarca != EstadoMarcaInvalidacion.NoInvalidada)
             {
-                _uidActual = null;
-                _sesionValida = false;
-                _ultimaValidacionOnlineUtc = default;
+                generacionANotificar = InvalidarEstadoEnMemoriaYLimpiarTemporal();
                 if (estadoMarca == EstadoMarcaInvalidacion.Invalidada)
                 {
                     await LimpiarSesionAsync();
@@ -451,18 +644,14 @@ public class AutenticacionServicio : IAutenticacionServicio
                 string.IsNullOrEmpty(localId) ||
                 string.Equals(localId, "usuario_local", StringComparison.OrdinalIgnoreCase))
             {
-                _uidActual = null;
-                _sesionValida = false;
-                _ultimaValidacionOnlineUtc = default;
+                generacionANotificar = InvalidarEstadoEnMemoriaYLimpiarTemporal();
                 return null;
             }
 
             var estadoSqlite = await EvaluarEstadoSesionEnSqliteAsync(localId);
             if (estadoSqlite != EstadoSesionSqlite.ActivaONoRegistrada)
             {
-                _uidActual = null;
-                _sesionValida = false;
-                _ultimaValidacionOnlineUtc = default;
+                generacionANotificar = InvalidarEstadoEnMemoriaYLimpiarTemporal();
                 if (estadoSqlite == EstadoSesionSqlite.Cerrada)
                 {
                     MarcarSesionInvalidada(true);
@@ -522,10 +711,6 @@ public class AutenticacionServicio : IAutenticacionServicio
                     await GuardarSesionAsync(email, localId, idToken, refreshToken, segundosValidez, ahoraUtc);
                     _firebase.EstablecerTokens(idToken, refreshToken);
 
-                    _uidActual = localId;
-                    _ultimaValidacionOnlineUtc = ahoraUtc;
-                    _sesionValida = true;
-
                     var renovadoLocal = new UsuarioLocal
                     {
                         Uid = localId,
@@ -537,13 +722,15 @@ public class AutenticacionServicio : IAutenticacionServicio
                     };
 
                     await GuardarUsuarioLocalEnSqliteAsync(renovadoLocal);
+                    generacionANotificar = PublicarSesionActivaYLimpiarTemporal(localId, ahoraUtc, forzarNuevaGeneracion: false);
                     return renovadoLocal;
                 }
 
                 if (rechazadoPorServidor)
                 {
                     // Solo un rechazo explícito y confirmado de Firebase cierra la sesión
-                    await CerrarSesionInternoAsync();
+                    var (_, genInvalidada) = await CerrarSesionInternoAsync();
+                    generacionANotificar = genInvalidada;
                     return null;
                 }
 
@@ -551,17 +738,11 @@ public class AutenticacionServicio : IAutenticacionServicio
                 {
                     // Pasaron más de 30 días sin validación online: solicitar conexión para renovar o iniciar sesión,
                     // pero NO borrar datos de SQLite ni destruir el refresh token almacenado.
-                    _uidActual = null;
-                    _sesionValida = false;
-                    _ultimaValidacionOnlineUtc = ultimaValidacionUtc;
+                    generacionANotificar = InvalidarEstadoEnMemoriaYLimpiarTemporal(ultimaValidacionUtc);
                     return null;
                 }
 
                 // Error de red/timeout dentro de la ventana permitida de 30 días: mantener la sesión local activa
-                _uidActual = localId;
-                _ultimaValidacionOnlineUtc = ultimaValidacionUtc;
-                _sesionValida = true;
-
                 var offlineLocal = new UsuarioLocal
                 {
                     Uid = localId,
@@ -573,12 +754,9 @@ public class AutenticacionServicio : IAutenticacionServicio
                 };
 
                 await GuardarUsuarioLocalEnSqliteAsync(offlineLocal);
+                generacionANotificar = PublicarSesionActivaYLimpiarTemporal(localId, ultimaValidacionUtc, forzarNuevaGeneracion: false);
                 return offlineLocal;
             }
-
-            _uidActual = localId;
-            _ultimaValidacionOnlineUtc = ultimaValidacionUtc;
-            _sesionValida = true;
 
             var restaurado = new UsuarioLocal
             {
@@ -591,16 +769,25 @@ public class AutenticacionServicio : IAutenticacionServicio
             };
 
             await GuardarUsuarioLocalEnSqliteAsync(restaurado);
+            generacionANotificar = PublicarSesionActivaYLimpiarTemporal(localId, ultimaValidacionUtc, forzarNuevaGeneracion: false);
             return restaurado;
         }
         catch (Exception ex)
         {
             System.Diagnostics.Debug.WriteLine($"[AUTENTICACION] Error restaurando sesion: {ex.Message}");
+            if (!TieneSesionValida())
+            {
+                LimpiarEstadosTemporalesEnMemoria();
+            }
             return null;
         }
         finally
         {
             _edicionCuenta.Release();
+            if (generacionANotificar > 0)
+            {
+                NotificarCambioSesion(generacionANotificar);
+            }
         }
     }
 

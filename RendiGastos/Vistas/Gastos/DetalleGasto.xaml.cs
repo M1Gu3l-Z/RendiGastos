@@ -1,4 +1,7 @@
+using System.Threading;
+using Microsoft.Maui.ApplicationModel;
 using RendiGastos.Modelos.Gastos;
+using RendiGastos.Servicios.Autenticacion;
 using RendiGastos.Servicios.Gastos;
 
 namespace RendiGastos.Vistas.Gastos;
@@ -7,7 +10,13 @@ namespace RendiGastos.Vistas.Gastos;
 public partial class DetalleGasto : ContentPage
 {
     private readonly IGastoServicio _gastoServicio;
+    private AutenticacionServicio? _authSuscrito;
     private Gasto? _gastoActual;
+    private long _generacionSesionActual;
+    private string? _uidSesionActual;
+    private long _gastoActualGeneracion;
+    private string? _gastoActualUid;
+    private long _solicitudCargaId;
 
     public string? GastoId { get; set; }
 
@@ -15,11 +24,117 @@ public partial class DetalleGasto : ContentPage
     {
         InitializeComponent();
         _gastoServicio = gastoServicio ?? throw new ArgumentNullException(nameof(gastoServicio));
+
+        Loaded += OnDetalleGastoLoaded;
+        Unloaded += OnDetalleGastoUnloaded;
+    }
+
+    private void OnDetalleGastoLoaded(object? sender, EventArgs e)
+    {
+        SuscribirCambiosSesion();
+    }
+
+    private void OnDetalleGastoUnloaded(object? sender, EventArgs e)
+    {
+        DesuscribirCambiosSesion();
+    }
+
+    private IAutenticacionServicio? ObtenerServicioAutenticacion()
+    {
+        return Handler?.MauiContext?.Services.GetService<IAutenticacionServicio>()
+               ?? IPlatformApplication.Current?.Services?.GetService<IAutenticacionServicio>()
+               ?? AutenticacionServicio.InstanciaActiva;
+    }
+
+    private void SuscribirCambiosSesion()
+    {
+        var authConcreto = ObtenerServicioAutenticacion() as AutenticacionServicio
+                           ?? AutenticacionServicio.InstanciaActiva;
+        if (authConcreto is null || ReferenceEquals(_authSuscrito, authConcreto))
+            return;
+
+        DesuscribirCambiosSesion();
+        _authSuscrito = authConcreto;
+        _authSuscrito.SesionCambiada += OnSesionCambiada;
+    }
+
+    private void DesuscribirCambiosSesion()
+    {
+        if (_authSuscrito is not null)
+        {
+            _authSuscrito.SesionCambiada -= OnSesionCambiada;
+            _authSuscrito = null;
+        }
+    }
+
+    private (long Generacion, string? Uid) ObtenerInstantaneaSesion()
+    {
+        var auth = ObtenerServicioAutenticacion();
+        if (auth is AutenticacionServicio authConcreto)
+            return authConcreto.ObtenerInstantaneaSesion();
+
+        return (0, auth?.ObtenerUidActual());
+    }
+
+    private bool EsSesionVigente(long generacionEsperada, string? uidEsperado)
+    {
+        if (string.IsNullOrWhiteSpace(uidEsperado) ||
+            string.Equals(uidEsperado, "usuario_local", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        var auth = ObtenerServicioAutenticacion();
+        if (auth is AutenticacionServicio authConcreto)
+            return authConcreto.EsSesionVigente(generacionEsperada, uidEsperado);
+
+        return string.Equals(auth?.ObtenerUidActual(), uidEsperado, StringComparison.Ordinal);
+    }
+
+    private void OnSesionCambiada()
+    {
+        Interlocked.Increment(ref _solicitudCargaId);
+        MainThread.BeginInvokeOnMainThread(() =>
+        {
+            var (generacion, uid) = ObtenerInstantaneaSesion();
+            if (generacion != _generacionSesionActual ||
+                !string.Equals(uid, _uidSesionActual, StringComparison.Ordinal) ||
+                string.IsNullOrWhiteSpace(uid))
+            {
+                _generacionSesionActual = generacion;
+                _uidSesionActual = uid;
+                LimpiarDetalleActual(mostrarNoEncontrado: false);
+            }
+        });
+    }
+
+    private void LimpiarDetalleActual(bool mostrarNoEncontrado)
+    {
+        _gastoActual = null;
+        _gastoActualGeneracion = 0;
+        _gastoActualUid = null;
+        CardPrincipal.IsVisible = false;
+        CardDetalles.IsVisible = false;
+        BorderNoEncontrado.IsVisible = mostrarNoEncontrado;
     }
 
     protected override async void OnAppearing()
     {
         base.OnAppearing();
+        SuscribirCambiosSesion();
+
+        var solicitudId = Interlocked.Increment(ref _solicitudCargaId);
+        var (generacion, uid) = ObtenerInstantaneaSesion();
+        if (!EsSesionVigente(generacion, uid))
+        {
+            _generacionSesionActual = generacion;
+            _uidSesionActual = null;
+            LimpiarDetalleActual(mostrarNoEncontrado: false);
+            return;
+        }
+
+        _generacionSesionActual = generacion;
+        _uidSesionActual = uid;
 
         var id = GastoId;
         if (string.IsNullOrWhiteSpace(id))
@@ -30,13 +145,11 @@ public partial class DetalleGasto : ContentPage
 
         if (string.IsNullOrWhiteSpace(id))
         {
-            BorderNoEncontrado.IsVisible = true;
-            CardPrincipal.IsVisible = false;
-            CardDetalles.IsVisible = false;
+            LimpiarDetalleActual(mostrarNoEncontrado: true);
             return;
         }
 
-        await CargarDetalleAsync(id);
+        await CargarDetalleAsync(id, generacion, uid!, solicitudId);
     }
 
     private static string? ExtraerIdDeUrl(string url)
@@ -48,21 +161,27 @@ public partial class DetalleGasto : ContentPage
         return match.Success ? match.Groups[1].Value : null;
     }
 
-    private async Task CargarDetalleAsync(string id)
+    private async Task CargarDetalleAsync(string id, long generacion, string uid, long solicitudId)
     {
         try
         {
             var gasto = await _gastoServicio.ObtenerGastoPorIdAsync(id);
 
-            if (gasto is null)
+            if (solicitudId != Volatile.Read(ref _solicitudCargaId) ||
+                !EsSesionVigente(generacion, uid))
             {
-                BorderNoEncontrado.IsVisible = true;
-                CardPrincipal.IsVisible = false;
-                CardDetalles.IsVisible = false;
+                return;
+            }
+
+            if (gasto is null || !string.Equals(gasto.UsuarioId, uid, StringComparison.Ordinal))
+            {
+                LimpiarDetalleActual(mostrarNoEncontrado: true);
                 return;
             }
 
             _gastoActual = gasto;
+            _gastoActualGeneracion = generacion;
+            _gastoActualUid = uid;
 
             string simbolo = !string.IsNullOrWhiteSpace(gasto.SimboloMoneda) ? gasto.SimboloMoneda : "S/";
             LblSimboloMoneda.Text = simbolo;
@@ -101,9 +220,10 @@ public partial class DetalleGasto : ContentPage
         catch (Exception ex)
         {
             System.Diagnostics.Debug.WriteLine($"Error al cargar detalle: {ex.Message}");
-            BorderNoEncontrado.IsVisible = true;
-            CardPrincipal.IsVisible = false;
-            CardDetalles.IsVisible = false;
+            if (solicitudId == Volatile.Read(ref _solicitudCargaId) && EsSesionVigente(generacion, uid))
+            {
+                LimpiarDetalleActual(mostrarNoEncontrado: true);
+            }
         }
     }
 
@@ -131,15 +251,35 @@ public partial class DetalleGasto : ContentPage
 
     private async Task CambiarEstadoAsync(string nuevoEstado)
     {
-        if (_gastoActual is null)
+        var gasto = _gastoActual;
+        var generacion = _gastoActualGeneracion;
+        var uid = _gastoActualUid;
+        if (gasto is null || !EsSesionVigente(generacion, uid))
+        {
+            LimpiarDetalleActual(mostrarNoEncontrado: false);
             return;
+        }
 
-        _gastoActual.Estado = nuevoEstado;
-        var guardado = await _gastoServicio.GuardarGastoAsync(_gastoActual);
+        string estadoAnterior = gasto.Estado;
+        gasto.Estado = nuevoEstado;
+        bool guardado = _gastoServicio is GastoServicio gastoServicioConcreto
+            ? await gastoServicioConcreto.GuardarGastoSiSesionVigenteAsync(gasto, generacion, uid)
+            : await _gastoServicio.GuardarGastoAsync(gasto);
+
+        if (!EsSesionVigente(generacion, uid) || !ReferenceEquals(_gastoActual, gasto))
+        {
+            gasto.Estado = estadoAnterior;
+            return;
+        }
+
         if (guardado)
         {
             LblEstado.Text = nuevoEstado;
             ActualizarColorEstado(nuevoEstado);
+        }
+        else
+        {
+            gasto.Estado = estadoAnterior;
         }
     }
 
@@ -149,32 +289,51 @@ public partial class DetalleGasto : ContentPage
 
     private async void OnEliminarClicked(object? sender, EventArgs e)
     {
-        if (_gastoActual is null || string.IsNullOrWhiteSpace(_gastoActual.Id))
+        var gasto = _gastoActual;
+        var generacion = _gastoActualGeneracion;
+        var uid = _gastoActualUid;
+        if (gasto is null || string.IsNullOrWhiteSpace(gasto.Id) || !EsSesionVigente(generacion, uid))
             return;
 
-        bool confirmar = await DisplayAlert(
+        bool confirmar = await DisplayAlertAsync(
             "Eliminar gasto",
-            $"¿Deseas eliminar el gasto \"{_gastoActual.Descripcion}\"?",
+            $"¿Deseas eliminar el gasto \"{gasto.Descripcion}\"?",
             "Sí, eliminar",
             "Cancelar");
 
         if (!confirmar)
             return;
 
-        bool eliminado = await _gastoServicio.EliminarGastoAsync(_gastoActual.Id);
+        if (!EsSesionVigente(generacion, uid) || !ReferenceEquals(_gastoActual, gasto))
+            return;
+
+        bool eliminado = _gastoServicio is GastoServicio gastoServicioConcreto
+            ? await gastoServicioConcreto.EliminarGastoSiSesionVigenteAsync(gasto.Id, generacion, uid)
+            : await _gastoServicio.EliminarGastoAsync(gasto.Id);
+
+        if (!EsSesionVigente(generacion, uid))
+            return;
+
         if (eliminado)
         {
-            await Shell.Current.GoToAsync("..", animate: false);
+            LimpiarDetalleActual(mostrarNoEncontrado: false);
+            if (Shell.Current is not null)
+            {
+                await Shell.Current.GoToAsync("..", animate: false);
+            }
         }
         else
         {
             string mensajeError = _gastoServicio.UltimoError ?? "No se pudo eliminar el gasto.";
-            await DisplayAlert("Error", mensajeError, "Aceptar");
+            await DisplayAlertAsync("Error", mensajeError, "Aceptar");
         }
     }
 
     private async void OnVolverClicked(object? sender, EventArgs e)
     {
-        await Shell.Current.GoToAsync("..", animate: false);
+        if (Shell.Current is not null)
+        {
+            await Shell.Current.GoToAsync("..", animate: false);
+        }
     }
 }
