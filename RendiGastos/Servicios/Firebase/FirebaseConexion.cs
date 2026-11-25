@@ -154,36 +154,108 @@ public class FirebaseConexion : IDisposable
         }
     }
 
+    internal bool UltimaActualizacionResultadoIncierto { get; private set; }
+
     public async Task<(bool exito, string mensaje)> ActualizarCuentaAsync(string token, string? nombre = null, string? contrasena = null)
     {
+        UltimaActualizacionResultadoIncierto = false;
+        HttpResponseMessage response;
+        string body;
         try
         {
             var datos = new Dictionary<string, object> { ["idToken"] = token, ["returnSecureToken"] = true };
             if (nombre is not null) datos["displayName"] = nombre;
             if (contrasena is not null) datos["password"] = contrasena;
             using var content = new StringContent(JsonSerializer.Serialize(datos), Encoding.UTF8, "application/json");
-            using var response = await _httpClient.PostAsync($"https://identitytoolkit.googleapis.com/v1/accounts:update?key={_claveApi}", content);
-            var body = await response.Content.ReadAsStringAsync();
+            using var request = new HttpRequestMessage(HttpMethod.Post, $"https://identitytoolkit.googleapis.com/v1/accounts:update?key={_claveApi}")
+            {
+                Content = content
+            };
+            response = await _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
+        }
+        catch (HttpRequestException)
+        {
+            UltimaActualizacionResultadoIncierto = true;
+            return (false, "No se pudo confirmar si el cambio se aplicó por un problema de conexión. Verifica tu conexión antes de intentar nuevamente.");
+        }
+        catch (TaskCanceledException)
+        {
+            UltimaActualizacionResultadoIncierto = true;
+            return (false, "No se pudo confirmar si el cambio se aplicó porque se agotó el tiempo de espera. Verifica tu conexión antes de intentar nuevamente.");
+        }
+        catch (Exception)
+        {
+            UltimaActualizacionResultadoIncierto = true;
+            return (false, "No se pudo confirmar si el cambio se aplicó debido a un error inesperado. Verifica tu sesión antes de intentar nuevamente.");
+        }
+
+        using (response)
+        {
+            try
+            {
+                body = await response.Content.ReadAsStringAsync();
+            }
+            catch (Exception)
+            {
+                if (response.IsSuccessStatusCode)
+                    return ProcesarRespuestaExitosaSinTokens(token, contrasena);
+
+                return (false, "No se pudo interpretar la respuesta del servidor. Intenta nuevamente.");
+            }
+
             if (!response.IsSuccessStatusCode)
             {
                 var codigo = ExtraerMensajeError(body);
                 return (false, codigo.StartsWith("WEAK_PASSWORD", StringComparison.Ordinal) ? "La contraseña no cumple la política de seguridad de la cuenta." :
-                    codigo is "CREDENTIAL_TOO_OLD_LOGIN_AGAIN" or "INVALID_ID_TOKEN" ? "Inicia sesión nuevamente para continuar." :
-                    codigo == "TOO_MANY_ATTEMPTS_TRY_LATER" ? "Demasiados intentos. Intenta más tarde." : "No se pudo actualizar la cuenta. Verifica la conexión e intenta nuevamente.");
+                    codigo is "CREDENTIAL_TOO_OLD_LOGIN_AGAIN" or "INVALID_ID_TOKEN" or "TOKEN_EXPIRED" or "USER_NOT_FOUND" ? "Inicia sesión nuevamente para continuar." :
+                    codigo == "USER_DISABLED" ? "La cuenta está deshabilitada. Contacta al administrador." :
+                    codigo == "TOO_MANY_ATTEMPTS_TRY_LATER" ? "Demasiados intentos. Intenta más tarde." :
+                    "No se pudo actualizar la cuenta. Intenta nuevamente.");
             }
-            using var doc = JsonDocument.Parse(body);
-            _idToken = LeerCadena(doc.RootElement, "idToken") ?? token;
-            _refreshToken = LeerCadena(doc.RootElement, "refreshToken") ?? _refreshToken;
-            return (true, "Cambios guardados.");
+
+            try
+            {
+                using var doc = JsonDocument.Parse(body);
+                var nuevoIdToken = LeerCadena(doc.RootElement, "idToken");
+                var nuevoRefreshToken = LeerCadena(doc.RootElement, "refreshToken");
+                if (contrasena is not null)
+                {
+                    _idToken = string.IsNullOrWhiteSpace(nuevoIdToken) ? null : nuevoIdToken;
+                    _refreshToken = string.IsNullOrWhiteSpace(nuevoRefreshToken) ? null : nuevoRefreshToken;
+                }
+                else
+                {
+                    _idToken = string.IsNullOrWhiteSpace(nuevoIdToken) ? token : nuevoIdToken;
+                    _refreshToken = string.IsNullOrWhiteSpace(nuevoRefreshToken) ? _refreshToken : nuevoRefreshToken;
+                }
+                return (true, "Cambios guardados.");
+            }
+            catch (Exception)
+            {
+                return ProcesarRespuestaExitosaSinTokens(token, contrasena);
+            }
         }
-        catch (HttpRequestException) { return (false, "No se pudo conectar. Revisa tu conexión."); }
-        catch (TaskCanceledException) { return (false, "La solicitud tardó demasiado. Intenta nuevamente."); }
+    }
+
+    private (bool exito, string mensaje) ProcesarRespuestaExitosaSinTokens(string tokenPrevio, string? contrasena)
+    {
+        if (contrasena is not null)
+        {
+            _idToken = null;
+            _refreshToken = null;
+        }
+        else
+        {
+            _idToken = tokenPrevio;
+        }
+        return (true, "Cambios guardados.");
     }
     public async Task<bool> SignOutAsync()
     {
         _idToken = null;
         _refreshToken = null;
         _localId = null;
+        NombreActual = null;
         System.Diagnostics.Debug.WriteLine("[FIREBASE] SignOut OK - tokens eliminados");
         return true;
     }

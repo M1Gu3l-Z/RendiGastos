@@ -1,3 +1,4 @@
+using RendiGastos.Navegacion;
 using RendiGastos.Servicios.Autenticacion;
 
 namespace RendiGastos.Vistas.MenuLateral.Cuenta;
@@ -6,11 +7,22 @@ public partial class CambiarContrasena : ContentPage
 {
     private readonly IAutenticacionServicio _servicio;
     private bool _ocupado;
+    private bool _sesionInvalidada;
 
     public CambiarContrasena(IAutenticacionServicio servicio)
     {
         InitializeComponent();
         _servicio = servicio;
+    }
+
+    private bool TieneSesionActivaValida()
+    {
+        if (_servicio is AutenticacionServicio authConcreto)
+            return authConcreto.TieneSesionValida();
+
+        var uid = _servicio.ObtenerUidActual();
+        return !string.IsNullOrWhiteSpace(uid) &&
+               !string.Equals(uid, "usuario_local", StringComparison.OrdinalIgnoreCase);
     }
 
     private void OnToggleActualClicked(object? sender, EventArgs e)
@@ -33,7 +45,7 @@ public partial class CambiarContrasena : ContentPage
 
     private async void OnGuardarClicked(object? sender, EventArgs e)
     {
-        if (_ocupado) return;
+        if (_ocupado || _sesionInvalidada) return;
 
         var actual = TxtActual.Text ?? string.Empty;
         var nueva = TxtNueva.Text ?? string.Empty;
@@ -67,6 +79,7 @@ public partial class CambiarContrasena : ContentPage
 
         _ocupado = true;
         BtnGuardar.IsEnabled = false;
+        BtnVolver.IsEnabled = false;
         TxtActual.IsEnabled = false;
         TxtNueva.IsEnabled = false;
         TxtConfirmar.IsEnabled = false;
@@ -81,25 +94,113 @@ public partial class CambiarContrasena : ContentPage
                 TxtActual.Text = string.Empty;
                 TxtNueva.Text = string.Empty;
                 TxtConfirmar.Text = string.Empty;
-                await Navigation.PopAsync();
+            }
+
+            if (!TieneSesionActivaValida())
+            {
+                _sesionInvalidada = true;
+                await NavegarALoginSeguroAsync();
+            }
+            else if (resultado.exito)
+            {
+                try
+                {
+                    await Navigation.PopAsync();
+                }
+                catch
+                {
+                    await DisplayAlertAsync("Navegación", "La contraseña se actualizó, pero no se pudo regresar automáticamente.", "Aceptar");
+                }
             }
         }
         catch
         {
-            await DisplayAlertAsync("Seguridad", "No se pudo completar la operación. Verifica tu conexión e intenta nuevamente.", "Aceptar");
+            if (!TieneSesionActivaValida())
+            {
+                _sesionInvalidada = true;
+                await DisplayAlertAsync("Seguridad", "La sesión local ya no es válida. Inicia sesión nuevamente.", "Aceptar");
+                await NavegarALoginSeguroAsync();
+            }
+            else
+            {
+                await DisplayAlertAsync("Seguridad", "No se pudo completar la operación. Verifica tu conexión e intenta nuevamente.", "Aceptar");
+            }
         }
         finally
         {
             _ocupado = false;
-            BtnGuardar.IsEnabled = true;
-            TxtActual.IsEnabled = true;
-            TxtNueva.IsEnabled = true;
-            TxtConfirmar.IsEnabled = true;
+            if (!_sesionInvalidada && TieneSesionActivaValida())
+            {
+                BtnGuardar.IsEnabled = true;
+                BtnVolver.IsEnabled = true;
+                TxtActual.IsEnabled = true;
+                TxtNueva.IsEnabled = true;
+                TxtConfirmar.IsEnabled = true;
+            }
+            else
+            {
+                _sesionInvalidada = true;
+                BtnGuardar.IsEnabled = false;
+                TxtActual.IsEnabled = false;
+                TxtNueva.IsEnabled = false;
+                TxtConfirmar.IsEnabled = false;
+                BtnVolver.IsEnabled = true;
+            }
         }
+    }
+
+    private async Task NavegarALoginSeguroAsync()
+    {
+        try
+        {
+            if (Shell.Current is not null)
+            {
+                Shell.Current.FlyoutIsPresented = false;
+                await Shell.Current.GoToAsync(Rutas.RutaLogin, animate: false);
+                return;
+            }
+        }
+        catch
+        {
+            // Fallback controlado abajo
+        }
+
+        await DisplayAlertAsync(
+            "Seguridad",
+            "La sesión local ya no es válida. Reinicia la aplicación e inicia sesión nuevamente.",
+            "Aceptar");
     }
 
     private async void OnVolverClicked(object? sender, EventArgs e)
     {
-        await Navigation.PopAsync();
+        if (_ocupado) return;
+
+        _ocupado = true;
+        BtnVolver.IsEnabled = false;
+        try
+        {
+            if (_sesionInvalidada || !TieneSesionActivaValida())
+            {
+                _sesionInvalidada = true;
+                await NavegarALoginSeguroAsync();
+                return;
+            }
+
+            try
+            {
+                await Navigation.PopAsync();
+            }
+            catch
+            {
+                await DisplayAlertAsync("Navegación", "No se pudo regresar a la pantalla anterior.", "Aceptar");
+            }
+        }
+        finally
+        {
+            _ocupado = false;
+            BtnVolver.IsEnabled = true;
+        }
     }
+
+    protected override bool OnBackButtonPressed() => _ocupado || _sesionInvalidada || base.OnBackButtonPressed();
 }

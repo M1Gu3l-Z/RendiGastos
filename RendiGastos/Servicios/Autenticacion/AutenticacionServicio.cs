@@ -19,6 +19,21 @@ public class AutenticacionServicio : IAutenticacionServicio
     private const string KeyExpiration = "firebase_token_expiration";
     private const string KeyLocalId = "firebase_local_id";
     private const string KeyUltimaValidacionOnline = "firebase_last_online_validation";
+    private const string KeySesionInvalidada = "auth_sesion_invalidada";
+
+    private enum EstadoMarcaInvalidacion
+    {
+        NoInvalidada,
+        Invalidada,
+        NoVerificable
+    }
+
+    private enum EstadoSesionSqlite
+    {
+        ActivaONoRegistrada,
+        Cerrada,
+        NoVerificable
+    }
 
     private string? _uidActual;
     private bool _sesionValida;
@@ -63,41 +78,53 @@ public class AutenticacionServicio : IAutenticacionServicio
 
     public async Task<UsuarioLocal?> IniciarSesionAsync(string correo, string contrasena)
     {
-        var (exito, localId, idToken, refreshToken, expiresIn, mensaje) =
-            await _firebase.SignInAsync(correo, contrasena);
-
-        if (!exito || string.IsNullOrEmpty(idToken) || string.IsNullOrEmpty(localId))
+        await _edicionCuenta.WaitAsync();
+        try
         {
-            System.Diagnostics.Debug.WriteLine($"[AUTENTICACION] Login fallido: {mensaje}");
-            return null;
+            var (exito, localId, idToken, refreshToken, expiresIn, mensaje) =
+                await _firebase.SignInAsync(correo, contrasena);
+
+            if (!exito || string.IsNullOrEmpty(idToken) || string.IsNullOrEmpty(localId))
+            {
+                System.Diagnostics.Debug.WriteLine($"[AUTENTICACION] Login fallido: {mensaje}");
+                return null;
+            }
+
+            var ahoraUtc = DateTime.UtcNow;
+            _firebase.EstablecerTokens(idToken, refreshToken);
+            _firebase.EstablecerLocalId(localId);
+            _uidActual = localId;
+            _ultimaValidacionOnlineUtc = ahoraUtc;
+            _sesionValida = true;
+
+            var expiracion = CalcularExpiracion(expiresIn);
+            var sesionGuardada = await GuardarSesionAsync(correo, localId, idToken, refreshToken, expiresIn, ahoraUtc);
+            await AsegurarLimpiezaTokensYDiagnosticoAsync();
+
+            if (!string.IsNullOrWhiteSpace(_firebase.NombreActual))
+                Preferences.Set($"nombre_usuario_{correo.ToLowerInvariant()}", _firebase.NombreActual);
+            var nombreGuardado = Preferences.Get($"nombre_usuario_{correo.ToLowerInvariant()}", string.Empty);
+            var usuarioLocal = new UsuarioLocal
+            {
+                Uid = localId,
+                Correo = correo,
+                NombreCompleto = !string.IsNullOrWhiteSpace(nombreGuardado) ? nombreGuardado : correo,
+                Token = string.Empty,
+                FechaExpiracionToken = expiracion,
+                SesionIniciada = true
+            };
+
+            var sqliteGuardado = await GuardarUsuarioLocalEnSqliteAsync(usuarioLocal);
+            if (sesionGuardada && sqliteGuardado)
+            {
+                MarcarSesionInvalidada(false);
+            }
+            return usuarioLocal;
         }
-
-        var ahoraUtc = DateTime.UtcNow;
-        _firebase.EstablecerTokens(idToken, refreshToken);
-        _firebase.EstablecerLocalId(localId);
-        _uidActual = localId;
-        _ultimaValidacionOnlineUtc = ahoraUtc;
-        _sesionValida = true;
-
-        var expiracion = CalcularExpiracion(expiresIn);
-        await GuardarSesionAsync(correo, localId, idToken, refreshToken, expiresIn, ahoraUtc);
-        await AsegurarLimpiezaTokensYDiagnosticoAsync();
-
-        if (!string.IsNullOrWhiteSpace(_firebase.NombreActual))
-            Preferences.Set($"nombre_usuario_{correo.ToLowerInvariant()}", _firebase.NombreActual);
-        var nombreGuardado = Preferences.Get($"nombre_usuario_{correo.ToLowerInvariant()}", string.Empty);
-        var usuarioLocal = new UsuarioLocal
+        finally
         {
-            Uid = localId,
-            Correo = correo,
-            NombreCompleto = !string.IsNullOrWhiteSpace(nombreGuardado) ? nombreGuardado : correo,
-            Token = string.Empty,
-            FechaExpiracionToken = expiracion,
-            SesionIniciada = true
-        };
-
-        await GuardarUsuarioLocalEnSqliteAsync(usuarioLocal);
-        return usuarioLocal;
+            _edicionCuenta.Release();
+        }
     }
 
     public async Task<bool> RegistrarUsuarioAsync(Usuario usuario, string contrasena)
@@ -172,12 +199,37 @@ public class AutenticacionServicio : IAutenticacionServicio
             if (!renovacion.exito || string.IsNullOrEmpty(renovacion.nuevoIdToken))
                 return (false, "No se pudo validar la sesión. Revisa tu conexión o inicia sesión nuevamente.");
             var resultado = await _firebase.ActualizarCuentaAsync(renovacion.nuevoIdToken, nombre: nombre);
-            await GuardarTokensCuentaAsync();
-            if (!resultado.exito) return resultado;
+            if (!resultado.exito)
+            {
+                try
+                {
+                    await GuardarTokensCuentaAsync();
+                }
+                catch (Exception ex)
+                {
+                    System.Diagnostics.Debug.WriteLine($"[AUTENTICACION] No se pudo persistir token renovado durante intento fallido de edicion de perfil ({ex.GetType().Name}).");
+                }
+                return resultado;
+            }
+
             Preferences.Set($"nombre_usuario_{perfil.Correo.ToLowerInvariant()}", nombre);
             perfil.NombreCompleto = nombre;
             perfil.FechaExpiracionToken = DateTime.UtcNow.AddHours(1);
             await GuardarUsuarioLocalEnSqliteAsync(perfil);
+
+            try
+            {
+                await GuardarTokensCuentaAsync();
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"[AUTENTICACION] Nombre actualizado remotamente, pero fallo la persistencia local de tokens ({ex.GetType().Name}).");
+                var limpiezaOk = await CerrarSesionInternoAsync();
+                return (true, limpiezaOk
+                    ? "Nombre actualizado, pero no se pudo conservar la sesión local. Inicia sesión nuevamente."
+                    : "Nombre actualizado, pero no se pudo conservar ni confirmar la limpieza completa de la sesión local. Reinicia la aplicación e inicia sesión nuevamente.");
+            }
+
             return (true, "Nombre actualizado.");
         }
         finally { _edicionCuenta.Release(); }
@@ -185,32 +237,88 @@ public class AutenticacionServicio : IAutenticacionServicio
 
     public async Task<(bool exito, string mensaje)> CambiarContrasenaAsync(string actual, string nueva)
     {
-        if (string.IsNullOrEmpty(actual)) return (false, "Ingresa tu contraseña actual.");
-        if (nueva.Length < 6) return (false, "La nueva contraseña debe tener al menos 6 caracteres.");
+        if (string.IsNullOrWhiteSpace(actual)) return (false, "Ingresa tu contraseña actual.");
+        if (string.IsNullOrWhiteSpace(nueva) || nueva.Length < 6) return (false, "La nueva contraseña debe tener al menos 6 caracteres.");
         if (actual == nueva) return (false, "La nueva contraseña debe ser diferente de la actual.");
         await _edicionCuenta.WaitAsync();
         try
         {
             var perfil = await ObtenerPerfilAsync();
-            if (perfil is null) return (false, "Inicia sesión nuevamente.");
+            if (perfil is null) return (false, "La sesión ha expirado. Inicia sesión nuevamente.");
             // Reautenticar sin reemplazar la sesión actual si la contraseña es incorrecta.
             using var verificacion = new FirebaseConexion();
             var login = await verificacion.SignInAsync(perfil.Correo, actual);
-            if (!login.exito || login.localId != perfil.Uid || string.IsNullOrEmpty(login.idToken))
-                return (false, "No se pudo validar la contraseña actual. Verifica tus datos y la conexión.");
+            if (!login.exito)
+                return (false, TraducirErrorReautenticacion(login.mensaje));
+            if (!string.Equals(login.localId, perfil.Uid, StringComparison.Ordinal) || string.IsNullOrEmpty(login.idToken))
+                return (false, "La sesión actual no es válida. Inicia sesión nuevamente.");
+
             var resultado = await verificacion.ActualizarCuentaAsync(login.idToken, contrasena: nueva);
-            if (!resultado.exito) return resultado;
+            if (!resultado.exito)
+            {
+                if (verificacion.UltimaActualizacionResultadoIncierto)
+                {
+                    var limpiezaOk = await CerrarSesionInternoAsync();
+                    return (false, limpiezaOk
+                        ? "No se pudo confirmar si la contraseña se actualizó por un problema de conexión. Por seguridad se cerró la sesión local; inicia sesión nuevamente para verificar."
+                        : "No se pudo confirmar si la contraseña se actualizó y no se pudo confirmar la limpieza completa de la sesión local. Reinicia la aplicación e inicia sesión nuevamente.");
+                }
+                return resultado;
+            }
+
+            if (string.IsNullOrEmpty(verificacion.IdToken) || string.IsNullOrEmpty(verificacion.RefreshToken))
+            {
+                var limpiezaOk = await CerrarSesionInternoAsync();
+                return (true, limpiezaOk
+                    ? "Contraseña actualizada. No se pudo obtener una nueva sesión; inicia sesión nuevamente."
+                    : "Contraseña actualizada, pero no se pudo obtener una nueva sesión ni confirmar la limpieza completa de la sesión local. Reinicia la aplicación e inicia sesión nuevamente.");
+            }
+
             _firebase.EstablecerTokens(verificacion.IdToken, verificacion.RefreshToken);
-            try { await GuardarTokensCuentaAsync(); }
-            catch { return (true, "Contraseña actualizada. No se pudo conservar la sesión: vuelve a iniciar sesión antes de cerrar la aplicación."); }
+            try
+            {
+                await GuardarTokensCuentaAsync();
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"[AUTENTICACION] Contrasena actualizada remotamente, pero fallo la persistencia local de tokens ({ex.GetType().Name}).");
+                var limpiezaOk = await CerrarSesionInternoAsync();
+                return (true, limpiezaOk
+                    ? "Contraseña actualizada. No se pudo guardar la sesión local; inicia sesión nuevamente."
+                    : "Contraseña actualizada, pero no se pudo guardar ni confirmar la limpieza completa de la sesión local. Reinicia la aplicación e inicia sesión nuevamente.");
+            }
             return (true, "Contraseña actualizada.");
         }
         finally { _edicionCuenta.Release(); }
     }
 
+    private static string TraducirErrorReautenticacion(string? mensaje)
+    {
+        if (string.Equals(mensaje, "Error de conexion", StringComparison.OrdinalIgnoreCase))
+            return "No se pudo conectar. Revisa tu conexión e intenta nuevamente.";
+
+        if (string.Equals(mensaje, "Correo o contrasena incorrectos.", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(mensaje, "Contrasena incorrecta.", StringComparison.OrdinalIgnoreCase))
+            return "La contraseña actual es incorrecta.";
+
+        if (string.Equals(mensaje, "Demasiados intentos. Intenta mas tarde.", StringComparison.OrdinalIgnoreCase))
+            return "Demasiados intentos. Intenta más tarde.";
+
+        if (string.Equals(mensaje, "La cuenta esta deshabilitada.", StringComparison.OrdinalIgnoreCase))
+            return "La cuenta está deshabilitada. Contacta al administrador.";
+
+        if (string.Equals(mensaje, "No existe una cuenta con ese correo.", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(mensaje, "La sesion ha vencido. Inicia sesion nuevamente.", StringComparison.OrdinalIgnoreCase) ||
+            string.Equals(mensaje, "La sesion no es valida. Inicia sesion nuevamente.", StringComparison.OrdinalIgnoreCase))
+            return "La sesión ha expirado o ya no es válida. Inicia sesión nuevamente.";
+
+        return "No se pudo validar la contraseña actual. Intenta nuevamente.";
+    }
+
     private async Task GuardarTokensCuentaAsync()
     {
-        if (string.IsNullOrEmpty(_firebase.IdToken) || string.IsNullOrEmpty(_firebase.RefreshToken)) return;
+        if (string.IsNullOrEmpty(_firebase.IdToken) || string.IsNullOrEmpty(_firebase.RefreshToken))
+            throw new InvalidOperationException("Tokens de sesión incompletos.");
         await SecureStorage.SetAsync(KeyIdToken, _firebase.IdToken);
         await SecureStorage.SetAsync(KeyRefreshToken, _firebase.RefreshToken);
         await SecureStorage.SetAsync(KeyExpiration, DateTime.UtcNow.AddHours(1).ToString("O"));
@@ -219,19 +327,115 @@ public class AutenticacionServicio : IAutenticacionServicio
     }
     public async Task<bool> CerrarSesionAsync()
     {
-        var resultado = await _firebase.SignOutAsync();
+        await _edicionCuenta.WaitAsync();
+        try
+        {
+            return await CerrarSesionInternoAsync();
+        }
+        finally
+        {
+            _edicionCuenta.Release();
+        }
+    }
+
+    private async Task<bool> CerrarSesionInternoAsync()
+    {
         _uidActual = null;
         _sesionValida = false;
         _ultimaValidacionOnlineUtc = default;
-        await LimpiarSesionAsync();
-        await CerrarSesionEnSqliteAsync();
-        return resultado;
+
+        bool marcaOk = MarcarSesionInvalidada(true);
+
+        bool resultadoFirebase;
+        try
+        {
+            resultadoFirebase = await _firebase.SignOutAsync();
+        }
+        catch (Exception ex)
+        {
+            resultadoFirebase = false;
+            System.Diagnostics.Debug.WriteLine($"[AUTENTICACION] Error cerrando sesion en FirebaseConexion ({ex.GetType().Name}).");
+        }
+
+        bool limpiezaSeguraOk;
+        try
+        {
+            limpiezaSeguraOk = await LimpiarSesionAsync();
+        }
+        catch (Exception ex)
+        {
+            limpiezaSeguraOk = false;
+            System.Diagnostics.Debug.WriteLine($"[AUTENTICACION] Error inesperado limpiando SecureStorage ({ex.GetType().Name}).");
+        }
+
+        bool cierreSqliteOk;
+        try
+        {
+            cierreSqliteOk = await CerrarSesionEnSqliteAsync();
+        }
+        catch (Exception ex)
+        {
+            cierreSqliteOk = false;
+            System.Diagnostics.Debug.WriteLine($"[AUTENTICACION] Error inesperado cerrando sesion en SQLite ({ex.GetType().Name}).");
+        }
+
+        return marcaOk && resultadoFirebase && limpiezaSeguraOk && cierreSqliteOk;
+    }
+
+    private static bool MarcarSesionInvalidada(bool invalidada)
+    {
+        try
+        {
+            if (invalidada)
+            {
+                Preferences.Set(KeySesionInvalidada, true);
+                return Preferences.Get(KeySesionInvalidada, false);
+            }
+
+            Preferences.Remove(KeySesionInvalidada);
+            return !Preferences.Get(KeySesionInvalidada, false);
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[AUTENTICACION] Error persistiendo marca de invalidacion ({ex.GetType().Name}).");
+            return false;
+        }
+    }
+
+    private static EstadoMarcaInvalidacion EvaluarMarcaInvalidacion()
+    {
+        try
+        {
+            return Preferences.Get(KeySesionInvalidada, false)
+                ? EstadoMarcaInvalidacion.Invalidada
+                : EstadoMarcaInvalidacion.NoInvalidada;
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[AUTENTICACION] No se pudo verificar la marca de invalidacion ({ex.GetType().Name}).");
+            return EstadoMarcaInvalidacion.NoVerificable;
+        }
     }
 
     public async Task<UsuarioLocal?> RestaurarSesionAsync()
     {
+        await _edicionCuenta.WaitAsync();
         try
         {
+            var estadoMarca = EvaluarMarcaInvalidacion();
+            if (estadoMarca != EstadoMarcaInvalidacion.NoInvalidada)
+            {
+                _uidActual = null;
+                _sesionValida = false;
+                _ultimaValidacionOnlineUtc = default;
+                if (estadoMarca == EstadoMarcaInvalidacion.Invalidada)
+                {
+                    await LimpiarSesionAsync();
+                    await CerrarSesionEnSqliteAsync();
+                }
+                return null;
+            }
+
             await AsegurarLimpiezaTokensYDiagnosticoAsync();
 
             var idToken = await SecureStorage.GetAsync(KeyIdToken);
@@ -250,6 +454,20 @@ public class AutenticacionServicio : IAutenticacionServicio
                 _uidActual = null;
                 _sesionValida = false;
                 _ultimaValidacionOnlineUtc = default;
+                return null;
+            }
+
+            var estadoSqlite = await EvaluarEstadoSesionEnSqliteAsync(localId);
+            if (estadoSqlite != EstadoSesionSqlite.ActivaONoRegistrada)
+            {
+                _uidActual = null;
+                _sesionValida = false;
+                _ultimaValidacionOnlineUtc = default;
+                if (estadoSqlite == EstadoSesionSqlite.Cerrada)
+                {
+                    MarcarSesionInvalidada(true);
+                    await LimpiarSesionAsync();
+                }
                 return null;
             }
 
@@ -325,11 +543,7 @@ public class AutenticacionServicio : IAutenticacionServicio
                 if (rechazadoPorServidor)
                 {
                     // Solo un rechazo explícito y confirmado de Firebase cierra la sesión
-                    _uidActual = null;
-                    _sesionValida = false;
-                    _ultimaValidacionOnlineUtc = default;
-                    await LimpiarSesionAsync();
-                    await CerrarSesionEnSqliteAsync();
+                    await CerrarSesionInternoAsync();
                     return null;
                 }
 
@@ -383,6 +597,10 @@ public class AutenticacionServicio : IAutenticacionServicio
         {
             System.Diagnostics.Debug.WriteLine($"[AUTENTICACION] Error restaurando sesion: {ex.Message}");
             return null;
+        }
+        finally
+        {
+            _edicionCuenta.Release();
         }
     }
 
@@ -487,10 +705,10 @@ public class AutenticacionServicio : IAutenticacionServicio
         }
     }
 
-    private async Task GuardarUsuarioLocalEnSqliteAsync(UsuarioLocal usuarioLocal)
+    private async Task<bool> GuardarUsuarioLocalEnSqliteAsync(UsuarioLocal usuarioLocal)
     {
         if (_sqlite is null || string.IsNullOrWhiteSpace(usuarioLocal.Uid))
-            return;
+            return true;
 
         try
         {
@@ -526,17 +744,46 @@ public class AutenticacionServicio : IAutenticacionServicio
             {
                 await db.InsertAsync(usuarioLocal);
             }
+            return true;
         }
         catch (Exception ex)
         {
             System.Diagnostics.Debug.WriteLine($"[AUTENTICACION] Error guardando UsuarioLocal en SQLite: {ex.Message}");
+            return false;
         }
     }
 
-    private async Task CerrarSesionEnSqliteAsync()
+    private async Task<EstadoSesionSqlite> EvaluarEstadoSesionEnSqliteAsync(string uid)
     {
         if (_sqlite is null)
-            return;
+            return EstadoSesionSqlite.ActivaONoRegistrada;
+
+        if (string.IsNullOrWhiteSpace(uid))
+            return EstadoSesionSqlite.NoVerificable;
+
+        try
+        {
+            var db = await _sqlite.ObtenerConexionAsync();
+            var existente = await db.Table<UsuarioLocal>()
+                .Where(u => u.Uid == uid)
+                .FirstOrDefaultAsync();
+
+            if (existente is not null && !existente.SesionIniciada)
+                return EstadoSesionSqlite.Cerrada;
+
+            return EstadoSesionSqlite.ActivaONoRegistrada;
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[AUTENTICACION] No se pudo verificar estado de sesion en SQLite ({ex.GetType().Name}).");
+            return EstadoSesionSqlite.NoVerificable;
+        }
+    }
+
+    private async Task<bool> CerrarSesionEnSqliteAsync()
+    {
+        if (_sqlite is null)
+            return true;
 
         try
         {
@@ -548,14 +795,16 @@ public class AutenticacionServicio : IAutenticacionServicio
                 u.Token = string.Empty;
                 await db.UpdateAsync(u);
             }
+            return true;
         }
         catch (Exception ex)
         {
             System.Diagnostics.Debug.WriteLine($"[AUTENTICACION] Error cerrando sesion en SQLite: {ex.Message}");
+            return false;
         }
     }
 
-    private async Task GuardarSesionAsync(string email, string? localId, string idToken, string? refreshToken, int expiresIn, DateTime ultimaValidacionUtc)
+    private async Task<bool> GuardarSesionAsync(string email, string? localId, string idToken, string? refreshToken, int expiresIn, DateTime ultimaValidacionUtc)
     {
         try
         {
@@ -571,10 +820,12 @@ public class AutenticacionServicio : IAutenticacionServicio
 
             await SecureStorage.SetAsync(KeyExpiration, CalcularExpiracion(expiresIn <= 0 ? 3600 : expiresIn).ToString("O"));
             await SecureStorage.SetAsync(KeyUltimaValidacionOnline, ultimaValidacionUtc.ToUniversalTime().ToString("O"));
+            return true;
         }
         catch (Exception ex)
         {
             System.Diagnostics.Debug.WriteLine($"[AUTENTICACION] Error guardando sesion: {ex.Message}");
+            return false;
         }
     }
 
@@ -590,23 +841,45 @@ public class AutenticacionServicio : IAutenticacionServicio
         }
     }
 
-    private Task LimpiarSesionAsync()
+    private async Task<bool> LimpiarSesionAsync()
     {
-        try
+        bool todoLimpio = true;
+        string[] claves =
         {
-            SecureStorage.Remove(KeyIdToken);
-            SecureStorage.Remove(KeyRefreshToken);
-            SecureStorage.Remove(KeyEmail);
-            SecureStorage.Remove(KeyLocalId);
-            SecureStorage.Remove(KeyExpiration);
-            SecureStorage.Remove(KeyUltimaValidacionOnline);
-        }
-        catch (Exception ex)
+            KeyIdToken,
+            KeyRefreshToken,
+            KeyEmail,
+            KeyLocalId,
+            KeyExpiration,
+            KeyUltimaValidacionOnline
+        };
+
+        foreach (var clave in claves)
         {
-            System.Diagnostics.Debug.WriteLine($"[AUTENTICACION] Error limpiando sesion: {ex.Message}");
+            try
+            {
+                SecureStorage.Remove(clave);
+            }
+            catch (Exception ex)
+            {
+                todoLimpio = false;
+                System.Diagnostics.Debug.WriteLine($"[AUTENTICACION] Error eliminando clave de sesion '{clave}' ({ex.GetType().Name}).");
+            }
+
+            try
+            {
+                var restante = await SecureStorage.GetAsync(clave);
+                if (restante is not null)
+                    todoLimpio = false;
+            }
+            catch (Exception ex)
+            {
+                todoLimpio = false;
+                System.Diagnostics.Debug.WriteLine($"[AUTENTICACION] No se pudo verificar ausencia de clave '{clave}' ({ex.GetType().Name}).");
+            }
         }
 
-        return Task.CompletedTask;
+        return todoLimpio;
     }
 
     private static DateTime CalcularExpiracion(int segundos)
