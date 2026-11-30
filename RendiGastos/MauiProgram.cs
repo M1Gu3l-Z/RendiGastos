@@ -28,8 +28,11 @@ namespace RendiGastos
             // SQLite para almacenar todos los datos locales (Gastos, Comprobantes, Categorías, Rendiciones y Sesión Local)
             // y Firebase Auth exclusivamente para la autenticación de usuarios.
             builder.Services.AddSingleton<SqliteServicio>();
+            builder.Services.AddSingleton<IAutenticacionOfflineServicio, AutenticacionOfflineServicio>();
             builder.Services.AddSingleton<IAutenticacionServicio>(serviceProvider =>
-                new AutenticacionServicio(serviceProvider.GetRequiredService<SqliteServicio>()));
+                new AutenticacionServicio(
+                    serviceProvider.GetRequiredService<SqliteServicio>(),
+                    autenticacionOffline: serviceProvider.GetRequiredService<IAutenticacionOfflineServicio>()));
             builder.Services.AddSingleton<IGastoServicio, GastoServicio>();
             builder.Services.AddSingleton<IRendicionServicio, RendicionServicio>();
 
