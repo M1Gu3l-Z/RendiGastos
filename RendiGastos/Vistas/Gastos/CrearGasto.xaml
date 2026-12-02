@@ -153,6 +153,18 @@
                                ReturnType="Next" />
                     </Border>
 
+                    <!-- Moneda -->
+                    <Label Text="Moneda *" FontSize="12" FontAttributes="Bold" TextColor="#4B6573" Margin="4,0,0,5" />
+                    <Border Style="{StaticResource CampoBorde}">
+                        <Picker x:Name="PkMoneda"
+                                Title="Seleccionar moneda"
+                                FontSize="14"
+                                HeightRequest="46"
+                                VerticalOptions="Center"
+                                TextColor="#1E3A47"
+                                BackgroundColor="Transparent" />
+                    </Border>
+
                     <!-- Monto y Fecha -->
                     <Grid ColumnDefinitions="*, *" ColumnSpacing="10">
                         <VerticalStackLayout Grid.Column="0">
@@ -178,6 +190,26 @@
                             </Border>
                         </VerticalStackLayout>
                     </Grid>
+
+                    <!-- Resumen tributario real OCR (solo visible si Scanit detectó subtotal/IGV) -->
+                    <Border x:Name="PanelDesgloseOcr"
+                            IsVisible="False"
+                            BackgroundColor="#F5FAFD"
+                            Stroke="#D7E7EE"
+                            StrokeThickness="1"
+                            StrokeShape="RoundRectangle 12"
+                            Padding="12,8"
+                            Margin="0,0,0,12">
+                        <VerticalStackLayout Spacing="2">
+                            <Label Text="Desglose tributario detectado por OCR"
+                                   FontSize="11"
+                                   FontAttributes="Bold"
+                                   TextColor="#124B63" />
+                            <Label x:Name="LblResumenDesgloseOcr"
+                                   FontSize="12"
+                                   TextColor="#4B6573" />
+                        </VerticalStackLayout>
+                    </Border>
 
                     <!-- Categoría -->
                     <Label Text="Categoría *" FontSize="12" FontAttributes="Bold" TextColor="#4B6573" Margin="4,0,0,5" />

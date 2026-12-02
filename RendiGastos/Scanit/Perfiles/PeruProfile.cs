@@ -172,31 +172,34 @@ public sealed partial class PeruProfile : ICountryReceiptProfile
             return ReceiptDocumentType.Unknown;
         }
 
-        if (NotaCreditoRegex().IsMatch(fullText))
+        // 1. Priorizar el bloque de encabezado (antes de datos del cliente, tabla de ítems o resumen)
+        // para evitar que una descripción comercial (ej. "SERVICIO DE HONORARIOS LEGALES" en una factura)
+        // distorsione la clasificación documental.
+        var headerLines = ExtractHeaderLines(lines);
+        if (headerLines.Count > 0)
         {
-            confidence = 0.96;
-            return ReceiptDocumentType.NotaDeCredito;
+            var headerText = string.Join(" ", headerLines);
+            var headerDetected = TryDetectExplicitDocumentType(headerText, out var headerConf);
+            if (headerDetected != ReceiptDocumentType.Unknown)
+            {
+                confidence = headerConf;
+                return headerDetected;
+            }
         }
 
-        if (FacturaRegex().IsMatch(fullText))
+        // 2. Búsqueda explícita en el texto completo (normalizando saltos de línea y espacios irregulares)
+        // sin permitir que palabras sueltas como "HONORARIOS" en descripciones clasifiquen el comprobante.
+        var normalizedFullText = NormalizeWhitespaceForClassification(fullText);
+        var fullDetected = TryDetectExplicitDocumentType(normalizedFullText, out var fullConf);
+        if (fullDetected != ReceiptDocumentType.Unknown)
         {
-            confidence = 0.96;
-            return ReceiptDocumentType.Factura;
+            confidence = fullConf;
+            return fullDetected;
         }
 
-        if (BoletaRegex().IsMatch(fullText))
-        {
-            confidence = 0.96;
-            return ReceiptDocumentType.Boleta;
-        }
-
-        if (TicketRegex().IsMatch(fullText))
-        {
-            confidence = 0.88;
-            return ReceiptDocumentType.Ticket;
-        }
-
-        // Inferir a partir del prefijo de la serie electrónica si el título fue distorsionado en la imagen
+        // 3. Inferencia prudente por prefijo inequívoco de serie electrónica (excluyendo E001/E###,
+        // ya que en SUNAT SEE-SOL la serie E001 se emite tanto para Facturas Electrónicas como para
+        // Recibos por Honorarios Electrónicos y por sí sola no determina el tipo documental).
         var seriesMatch = ElectronicSeriesRegex().Match(fullText);
         if (seriesMatch.Success)
         {
@@ -207,7 +210,7 @@ public sealed partial class PeruProfile : ICountryReceiptProfile
                 return ReceiptDocumentType.NotaDeCredito;
             }
 
-            if (series.StartsWith('F') || series.Equals("E001", StringComparison.Ordinal))
+            if (series.StartsWith('F'))
             {
                 confidence = 0.86;
                 return ReceiptDocumentType.Factura;
@@ -220,13 +223,91 @@ public sealed partial class PeruProfile : ICountryReceiptProfile
             }
         }
 
-        // Si es un comprobante físico con serie 001/002/0001 y no desglosa IGV separado, suele ser Boleta de Venta física
-        if (PhysicalOrTicketSeriesRegex().IsMatch(fullText) &&
-            !fullText.Contains("I.G.V", StringComparison.OrdinalIgnoreCase) &&
-            !fullText.Contains("OP. GRAVADA", StringComparison.OrdinalIgnoreCase))
+        // 4. Series físicas o de ticket explícitas (T### -> Ticket; 0### solo si no tiene estructura ambigua)
+        var physicalMatch = PhysicalOrTicketSeriesRegex().Match(fullText);
+        if (physicalMatch.Success)
         {
-            confidence = 0.80;
+            var physicalSeries = NormalizePhysicalSeries(physicalMatch.Groups[1].Value);
+            if (physicalSeries.StartsWith('T'))
+            {
+                confidence = 0.82;
+                return ReceiptDocumentType.Ticket;
+            }
+
+            if (!fullText.Contains("I.G.V", StringComparison.OrdinalIgnoreCase) &&
+                !fullText.Contains("OP. GRAVADA", StringComparison.OrdinalIgnoreCase) &&
+                !fullText.Contains("HONORARIOS", StringComparison.OrdinalIgnoreCase))
+            {
+                confidence = 0.78;
+                return ReceiptDocumentType.Boleta;
+            }
+        }
+
+        return ReceiptDocumentType.Unknown;
+    }
+
+    private static List<string> ExtractHeaderLines(IReadOnlyList<string> lines)
+    {
+        var result = new List<string>();
+        var limit = Math.Min(lines.Count, 12);
+        for (var i = 0; i < limit; i++)
+        {
+            var line = lines[i];
+            if (string.IsNullOrWhiteSpace(line))
+            {
+                continue;
+            }
+
+            if (i > 1 && (IsCustomerSectionLine(line) || DocumentBodyStartRegex().IsMatch(line)))
+            {
+                break;
+            }
+
+            result.Add(line.Trim());
+        }
+
+        return result;
+    }
+
+    private static string NormalizeWhitespaceForClassification(string text) =>
+        Regex.Replace(text, @"\s+", " ").Trim();
+
+    private static ReceiptDocumentType TryDetectExplicitDocumentType(string text, out double confidence)
+    {
+        confidence = 0.0;
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return ReceiptDocumentType.Unknown;
+        }
+
+        if (NotaCreditoRegex().IsMatch(text))
+        {
+            confidence = 0.96;
+            return ReceiptDocumentType.NotaDeCredito;
+        }
+
+        if (ReciboHonorariosRegex().IsMatch(text))
+        {
+            confidence = 0.96;
+            return ReceiptDocumentType.ReciboPorHonorarios;
+        }
+
+        if (FacturaRegex().IsMatch(text))
+        {
+            confidence = 0.96;
+            return ReceiptDocumentType.Factura;
+        }
+
+        if (BoletaRegex().IsMatch(text))
+        {
+            confidence = 0.96;
             return ReceiptDocumentType.Boleta;
+        }
+
+        if (TicketRegex().IsMatch(text))
+        {
+            confidence = 0.88;
+            return ReceiptDocumentType.Ticket;
         }
 
         return ReceiptDocumentType.Unknown;
@@ -619,14 +700,20 @@ public sealed partial class PeruProfile : ICountryReceiptProfile
     [GeneratedRegex(@"N[O0]TA\s+DE\s+CR[EÉÈË]DIT[O0](\s+ELECTR[OÓ0]NICA)?", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex NotaCreditoRegex();
 
-    [GeneratedRegex(@"F[AÁ4]CTUR[AÁ](\s+ELECTR[OÓ0]NICA|\s+DE\s+VENTA)?", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"\bRECIB[O0]\s+(?:P[O0]R|DE)\s+H[O0]N[O0]RARI[O0]S(?:\s+ELECTR[OÓ0]NIC[O0])?\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex ReciboHonorariosRegex();
+
+    [GeneratedRegex(@"\bF[AÁ4]CTUR[AÁ](\s+ELECTR[OÓ0]NICA|\s+DE\s+VENTA)?\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex FacturaRegex();
 
     [GeneratedRegex(@"B[O0]L\s*[EÉÈË]?\s*[TI1L]?\s*[AÁÀÄ](\s+DE\s+VEN\s*[TI1L]?\s*A)?(\s+ELECTR[OÓ0]NICA)?|B[O0]L.{1,5}VE.{1,4}TA", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex BoletaRegex();
 
-    [GeneratedRegex(@"TICKET(\s+DE\s+VENTA|\s+M[AÁ]QUINA\s+REGISTRADORA)?|COMPROBANTE\s+DE\s+PAGO", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"\bTICKET(\s+DE\s+VENTA|\s+M[AÁ]QUINA\s+REGISTRADORA)?\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex TicketRegex();
+
+    [GeneratedRegex(@"\b(?:CANT(?:IDAD|\.)?\s+DESCRIPCI[OÓ]N|DESCRIPCI[OÓ]N\s+CANT|OP\.?\s*GRAVAD|SUB\s*[-]?\s*TOTAL|IMPORTE\s+TOTAL|TOTAL\s+A\s+PAGAR|TOTAL\s+NETO)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex DocumentBodyStartRegex();
 
     [GeneratedRegex(@"(?:R\.?\s*[UÚI1]?\.?\s*C\.?|Rt\.?)\s*(?:N[°ºoer.]*|NRO\.?|NUM\.?)?\s*[:#.-]*\s*((?:1[0567]|20)(?:[\s-]*[\dA-Za-z|!]){9})\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex LabeledRucRegex();

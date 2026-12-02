@@ -18,10 +18,12 @@ public partial class ReceiptParserService : IReceiptParser
     private readonly OcrScannerOptions _options;
     private readonly Dictionary<string, ICountryReceiptProfile> _profiles = new(StringComparer.OrdinalIgnoreCase);
 
+    private const decimal MaxAuthorizedAmount = 999999999.99m;
+
     private static readonly string[] IgnoredHeaderKeywords =
     [
-        "BOLETA", "B0LETA", "FACTURA", "NOTA DE CREDITO", "NOTA DE CRÉDITO", "TICKET", "COMPROBANTE",
-        "ELECTRONICA", "ELECTRÓNICA", "RUC", "R.U.C.",
+        "BOLETA", "B0LETA", "FACTURA", "NOTA DE CREDITO", "NOTA DE CRÉDITO", "RECIBO POR HONORARIOS", "RECIBO DE HONORARIOS",
+        "TICKET", "COMPROBANTE", "ELECTRONICA", "ELECTRÓNICA", "ELECTRONICO", "ELECTRÓNICO", "RUC", "R.U.C.",
         "AV.", "AVENIDA", "JR.", "JIRON", "JIRÓN", "CALLE", "CA.", "PSJ.", "PASAJE",
         "MZ.", "LOTE", "LT.", "URB.", "URBANIZACION", "DISTRITO", "PROVINCIA", "DEPARTAMENTO",
         "LIMA", "AREQUIPA", "TRUJILLO", "CUSCO", "CALLAO",
@@ -39,7 +41,9 @@ public partial class ReceiptParserService : IReceiptParser
     [
         "SUBTOTAL", "SUB TOTAL", "SUB-TOTAL", "OP. GRAVADA", "OP. GRAVADAS", "OP GRAVADA", "OP. GRAVACLA", "OPERACION GRAVADA",
         "OP. EXONERADA", "OP- EXONERADA", "OP. INAFECTA", "GRAVADA", "GRAVACLA", "EXONERADA", "INAFECTA", "DESCUENTO",
+        "RETENCION", "RETENCIÓN", "PERCEPCION", "PERCEPCIÓN", "DETRACCION", "DETRACCIÓN", "OTROS TRIBUTOS", "OTROS CARGOS",
         "I.G.V", "IGV", "ICBPER", "IMPORTE TOTAL", "TOTAL A PAGAR", "TOTAL VENTA", "TOTAL S/", "TOTAL SI.",
+        "TOTAL NETO", "TOTAL HONORARIOS", "TOTAL POR HONORARIOS", "NETO RECIBIDO", "NETO A RECIBIR",
         "PRECIO VENTA", "VALOR VENTA", "MONTO NETO", "SON:", "EFECTIVO", "VUELTO", "CAMBIO",
         "TARJETA", "VISA", "MASTERCARD", "AMEX", "YAPE", "PLIN", "TRANSFERENCIA", "FORMA DE PAGO", "PAGOS REALIZADOS",
         "CONDICION DE PAGO", "CONTADO", "CREDITO", "REPRESENTACION IMPRESA", "REPRESENTACIÓN IMPRESA",
@@ -144,27 +148,32 @@ public partial class ReceiptParserService : IReceiptParser
         var profile = ResolveProfile(countryCode);
         var fullText = rawOcrText ?? string.Empty;
 
-        var lines = fullText
+        var allLines = fullText
             .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
             .Where(l => !string.IsNullOrWhiteSpace(l))
             .ToList();
+
+        // Separar líneas de contenido OCR de posibles cargas QR (pipe-delimited o URLs)
+        // para evaluar de forma independiente la evidencia OCR y la evidencia QR antes de fusionarlas.
+        var lines = allLines.Where(l => !IsQrOrUrlPayloadLine(l)).ToList();
+        var ocrText = string.Join(Environment.NewLine, lines);
 
         var receipt = new ReceiptData
         {
             RawOcrText = fullText,
             SpatialOcrText = BuildSpatialTextFromRawText(fullText),
             CountryCode = profile.CountryCode,
-            Currency = profile.DefaultCurrency,
-            CurrencySymbol = profile.DefaultCurrencySymbol,
+            Currency = string.Empty,
+            CurrencySymbol = string.Empty,
             TaxRate = profile.DefaultTaxRate
         };
 
-        // 1. Tipo de documento (Boleta, Factura, Nota de crédito, Ticket)
-        receipt.DocumentType = profile.DetectDocumentType(fullText, lines, out var docTypeConfidence);
+        // 1. Tipo de documento (Boleta, Factura, Recibo por Honorarios, Nota de crédito, Ticket)
+        receipt.DocumentType = profile.DetectDocumentType(ocrText, lines, out var docTypeConfidence);
         receipt.FieldConfidences[ReceiptFieldNames.DocumentType] = docTypeConfidence;
 
         // 2. RUC / RUT del emisor
-        receipt.EmitterTaxId = profile.ExtractEmitterTaxId(fullText, lines, out var taxIdConfidence);
+        receipt.EmitterTaxId = profile.ExtractEmitterTaxId(ocrText, lines, out var taxIdConfidence);
         receipt.FieldConfidences[ReceiptFieldNames.EmitterTaxId] = taxIdConfidence;
         if (!string.IsNullOrWhiteSpace(receipt.EmitterTaxId) && !profile.ValidateTaxId(receipt.EmitterTaxId, out _))
         {
@@ -173,7 +182,7 @@ public partial class ReceiptParserService : IReceiptParser
 
         // 3. Serie y número correlativo
         receipt.SeriesAndNumber = profile.ExtractSeriesAndNumber(
-            fullText,
+            ocrText,
             lines,
             receipt.DocumentType,
             out var series,
@@ -183,19 +192,34 @@ public partial class ReceiptParserService : IReceiptParser
         receipt.CorrelativeNumber = correlative;
         receipt.FieldConfidences[ReceiptFieldNames.SeriesAndNumber] = seriesConfidence;
 
-        // Si el tipo de documento era desconocido pero se encontró serie electrónica o física, lo refinamos
+        // Refinamiento prudente por prefijo inequívoco de serie (excluyendo E001/E### por ambigüedad SEE-SOL)
         if (receipt.DocumentType == ReceiptDocumentType.Unknown && !string.IsNullOrWhiteSpace(series))
         {
-            if (series.StartsWith('F') || series.Equals("E001", StringComparison.OrdinalIgnoreCase))
+            if (series.StartsWith("FC", StringComparison.OrdinalIgnoreCase) || series.StartsWith("BC", StringComparison.OrdinalIgnoreCase))
+            {
+                receipt.DocumentType = ReceiptDocumentType.NotaDeCredito;
+                receipt.FieldConfidences[ReceiptFieldNames.DocumentType] = 0.84;
+            }
+            else if (series.StartsWith('F') || series.StartsWith('f'))
             {
                 receipt.DocumentType = ReceiptDocumentType.Factura;
                 receipt.FieldConfidences[ReceiptFieldNames.DocumentType] = 0.86;
             }
-            else if (series.StartsWith('B') || series.Equals("EB01", StringComparison.OrdinalIgnoreCase) || series.StartsWith('0'))
+            else if (series.StartsWith('B') || series.StartsWith('b') || series.Equals("EB01", StringComparison.OrdinalIgnoreCase))
             {
                 receipt.DocumentType = ReceiptDocumentType.Boleta;
                 receipt.FieldConfidences[ReceiptFieldNames.DocumentType] = 0.84;
             }
+            else if (series.StartsWith('T') || series.StartsWith('t'))
+            {
+                receipt.DocumentType = ReceiptDocumentType.Ticket;
+                receipt.FieldConfidences[ReceiptFieldNames.DocumentType] = 0.82;
+            }
+        }
+
+        if (receipt.DocumentType == ReceiptDocumentType.ReciboPorHonorarios)
+        {
+            receipt.TaxRate = 0m;
         }
 
         // 4. Razón social / Nombre comercial del emisor
@@ -203,22 +227,28 @@ public partial class ReceiptParserService : IReceiptParser
         receipt.FieldConfidences[ReceiptFieldNames.EmitterName] = emitterNameConfidence;
 
         // 5. Fecha de emisión (dd/MM/yyyy, dd-MM-yyyy, yyyy-MM-dd, o recuadro DIA/MES/AÑO)
-        receipt.IssueDate = ExtractIssueDate(fullText, lines, out var dateConfidence);
+        receipt.IssueDate = ExtractIssueDate(ocrText, lines, out var dateConfidence);
         receipt.FieldConfidences[ReceiptFieldNames.IssueDate] = dateConfidence;
 
-        // 6. Moneda (PEN, S/, USD, $)
-        var (currencyCode, currencySymbol, currencyConfidence) = ExtractCurrency(fullText, profile);
+        // 6. Moneda explícita (PEN, S/, USD, $, u otras monedas detectadas sin inventar PEN si falta evidencia)
+        var (currencyCode, currencySymbol, currencyConfidence) = ExtractCurrency(ocrText, profile);
         receipt.Currency = currencyCode;
         receipt.CurrencySymbol = currencySymbol;
         receipt.FieldConfidences[ReceiptFieldNames.Currency] = currencyConfidence;
+        if (!string.IsNullOrWhiteSpace(currencyCode) &&
+            !string.Equals(currencyCode, "PEN", StringComparison.OrdinalIgnoreCase) &&
+            !string.Equals(currencyCode, "USD", StringComparison.OrdinalIgnoreCase))
+        {
+            receipt.ValidationWarnings.Add($"Se detectó una moneda no soportada para nuevos gastos ({currencyCode}); requiere revisión.");
+        }
 
-        // 7. Ítems del comprobante (primera pasada directa para servir de respaldo al cálculo de montos)
+        // 7. Ítems del comprobante (primera pasada directa)
         receipt.Items = ExtractItems(lines, null, out var itemsConfidence);
 
-        // 8. Montos: Subtotal, IGV/IVA y Total + validación cruzada matemática y respaldo desde SON:/Pagos/Ítems
-        ExtractAmounts(fullText, lines, profile, receipt);
+        // 8. Montos: extracción estricta exclusivamente de importes explícitamente reconocidos (sin fabricación de IGV ni subtotal)
+        ExtractAmounts(ocrText, lines, profile, receipt);
 
-        // Segunda pasada de ítems con el Total ya conocido (permite extraer ítems en tablas Descripción|Cant|Precio o zonas tabulares donde el precio fue atenuado)
+        // Segunda pasada de ítems con el Total ya conocido (solo para mejorar extracción de ítems, nunca para fabricar impuestos)
         if (receipt.Items.Count == 0 || receipt.Items.Any(it => it.TotalPrice <= 0))
         {
             var secondPassItems = ExtractItems(lines, receipt.Total, out var secondPassConfidence);
@@ -227,10 +257,12 @@ public partial class ReceiptParserService : IReceiptParser
                 receipt.Items = secondPassItems;
                 itemsConfidence = secondPassConfidence;
 
-                // Si los ítems de la zona tabular aportaron un Total y el comprobante aún no tenía Total, recalcular montos
-                if ((!receipt.Total.HasValue || receipt.Total.Value <= 0) && receipt.Items.Sum(it => it.TotalPrice) > 0)
+                if ((!receipt.Total.HasValue || receipt.Total.Value <= 0) &&
+                    !receipt.Subtotal.HasValue &&
+                    !receipt.TaxAmount.HasValue &&
+                    receipt.Items.Sum(it => it.TotalPrice) > 0)
                 {
-                    ExtractAmounts(fullText, lines, profile, receipt);
+                    ExtractAmounts(ocrText, lines, profile, receipt);
                 }
             }
         }
@@ -244,7 +276,7 @@ public partial class ReceiptParserService : IReceiptParser
                 var sumItems = receipt.Items.Sum(it => it.TotalPrice);
                 if (Math.Abs(sumItems - receipt.Total.Value) <= 0.25m)
                 {
-                    avgItemConf = Math.Min(0.98, avgItemConf + 0.05);
+                    avgItemConf = Math.Min(0.95, avgItemConf + 0.03);
                 }
             }
 
@@ -253,10 +285,15 @@ public partial class ReceiptParserService : IReceiptParser
 
         receipt.FieldConfidences[ReceiptFieldNames.Items] = itemsConfidence;
 
-        // 9. Refinamiento por cadena resumen SUNAT (formato QR pipe-delimited: RUC|01/03/07|SERIE|CORRELATIVO|IGV|TOTAL|FECHA|...)
+        // 9. Fusión determinista con código QR SUNAT validado (formato pipe-delimited oficial)
         TryApplySunatQrPipeSummary(fullText, profile, receipt);
 
-        // 10. Evaluación de campos dudosos y confianza global
+        if (receipt.DocumentType == ReceiptDocumentType.ReciboPorHonorarios)
+        {
+            receipt.TaxRate = 0m;
+        }
+
+        // 10. Evaluación de campos dudosos y confianza global honesta
         EvaluateDoubtfulFields(receipt, profile);
 
         return Task.FromResult(receipt);
@@ -569,14 +606,119 @@ public partial class ReceiptParserService : IReceiptParser
         string fullText,
         ICountryReceiptProfile profile)
     {
-        if (UsdCurrencyRegex().IsMatch(fullText))
+        if (string.IsNullOrWhiteSpace(fullText))
         {
-            return ("USD", "US$", 0.96);
+            return (string.Empty, string.Empty, 0.0);
         }
 
-        if (PenCurrencyRegex().IsMatch(fullText))
+        // Priorizar evidencia de moneda en líneas de totales/resumen tributario o importe en letras
+        // para evitar que una referencia informativa al pie (ej. tipo de cambio USD o soles) sobrescriba la moneda real.
+        var lines = fullText.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        int summaryPenHits = 0;
+        int summaryUsdHits = 0;
+        bool totalLineHasPen = false;
+        bool totalLineHasUsd = false;
+
+        foreach (var line in lines)
         {
-            return ("PEN", "S/", 0.96);
+            bool isTotalLine = TotalLineRegex().IsMatch(line) || SonSpanishWordsRegex().IsMatch(line);
+            bool isSummaryLine = isTotalLine || SubtotalLineRegex().IsMatch(line) || TaxLineRegex().IsMatch(line);
+            if (!isSummaryLine)
+            {
+                continue;
+            }
+
+            bool hasPen = PenCurrencyRegex().IsMatch(line);
+            bool hasUsd = UsdCurrencyRegex().IsMatch(line) || (!hasPen && line.Contains('$'));
+
+            if (hasPen)
+            {
+                summaryPenHits++;
+                if (isTotalLine) totalLineHasPen = true;
+            }
+
+            if (hasUsd)
+            {
+                summaryUsdHits++;
+                if (isTotalLine) totalLineHasUsd = true;
+            }
+        }
+
+        if (summaryPenHits > 0 && summaryUsdHits == 0)
+        {
+            return ("PEN", "S/", 0.95);
+        }
+
+        if (summaryUsdHits > 0 && summaryPenHits == 0)
+        {
+            return ("USD", "US$", 0.95);
+        }
+
+        if (summaryPenHits > 0 && summaryUsdHits > 0)
+        {
+            if (totalLineHasPen && !totalLineHasUsd)
+            {
+                return ("PEN", "S/", 0.90);
+            }
+
+            if (totalLineHasUsd && !totalLineHasPen)
+            {
+                return ("USD", "US$", 0.90);
+            }
+
+            // Conflicto real de monedas en líneas de totales: marcar confianza baja para revisión explícita.
+            return (summaryPenHits >= summaryUsdHits ? "PEN" : "USD",
+                    summaryPenHits >= summaryUsdHits ? "S/" : "US$",
+                    0.50);
+        }
+
+        bool docHasPen = PenCurrencyRegex().IsMatch(fullText);
+        bool docHasUsd = UsdCurrencyRegex().IsMatch(fullText);
+
+        if (docHasPen && !docHasUsd)
+        {
+            return ("PEN", "S/", 0.95);
+        }
+
+        if (docHasUsd && !docHasPen)
+        {
+            return ("USD", "US$", 0.95);
+        }
+
+        if (docHasPen && docHasUsd)
+        {
+            // Evitar que menciones de "TIPO DE CAMBIO USD" en comprobantes en Soles desplace a PEN.
+            int penCount = PenCurrencyRegex().Matches(fullText).Count;
+            int usdCount = UsdCurrencyRegex().Matches(fullText).Count;
+            if (penCount > usdCount)
+            {
+                return ("PEN", "S/", 0.85);
+            }
+
+            if (usdCount > penCount)
+            {
+                return ("USD", "US$", 0.85);
+            }
+
+            return ("PEN", "S/", 0.55);
+        }
+
+        var foreignMatch = UnsupportedCurrencyRegex().Match(fullText);
+        if (foreignMatch.Success)
+        {
+            var token = foreignMatch.Value.Trim().ToUpperInvariant();
+            return token switch
+            {
+                "€" or "EUR" or "EURO" or "EUROS" => ("EUR", "€", 0.90),
+                "£" or "GBP" => ("GBP", "£", 0.90),
+                "CLP" => ("CLP", "CLP", 0.88),
+                "BRL" or "R$" => ("BRL", "R$", 0.88),
+                "MXN" => ("MXN", "MXN", 0.88),
+                "COP" => ("COP", "COP", 0.88),
+                "ARS" => ("ARS", "ARS", 0.88),
+                "BOB" => ("BOB", "Bs", 0.88),
+                _ => (token, token, 0.85)
+            };
         }
 
         if (fullText.Contains('$'))
@@ -584,7 +726,25 @@ public partial class ReceiptParserService : IReceiptParser
             return ("USD", "$", 0.78);
         }
 
-        return (profile.DefaultCurrency, profile.DefaultCurrencySymbol, 0.75);
+        // Si no existe ninguna evidencia de moneda en el texto OCR, no inventarla silenciosamente.
+        return (string.Empty, string.Empty, 0.0);
+    }
+
+    private readonly record struct AmountCandidate(
+        decimal Value,
+        int Priority,
+        double Confidence,
+        bool HasExplicitDecimals = true,
+        bool WasRateSkipped = false,
+        string? RawToken = null);
+
+    private enum VerticalSummarySlotKind
+    {
+        None = 0,
+        Subtotal = 1,
+        Tax = 2,
+        Total = 3,
+        OtherSummary = 4
     }
 
     private static void ExtractAmounts(
@@ -593,233 +753,624 @@ public partial class ReceiptParserService : IReceiptParser
         ICountryReceiptProfile profile,
         ReceiptData receipt)
     {
-        decimal? subtotal = null;
-        double subtotalConf = 0.0;
+        var subtotalCandidates = new List<AmountCandidate>();
+        var taxCandidates = new List<AmountCandidate>();
+        var totalCandidates = new List<AmountCandidate>();
 
-        decimal? taxAmount = null;
-        double taxConf = 0.0;
-
-        decimal? total = null;
-        double totalConf = 0.0;
+        bool sawInvalidSubtotal = false;
+        bool sawInvalidTax = false;
+        bool sawInvalidTotal = false;
 
         var consumedStandaloneLines = new HashSet<int>();
+        var handledVerticalLabelLines = new HashSet<int>();
 
-        // Analizar línea por línea para extraer Subtotal, IGV/IVA y Total (soportando filas horizontales, verticales y levemente inclinadas)
+        // 0. Emparejamiento previo de bloques verticales apilados (N etiquetas consecutivas sin monto -> N importes independientes).
+        // Evita que "IMPORTE TOTAL" capture el primer monto (Subtotal) cuando etiquetas e importes están apilados en bloques.
+        TryExtractVerticalSummaryBlocks(
+            lines,
+            profile,
+            receipt,
+            subtotalCandidates,
+            taxCandidates,
+            totalCandidates,
+            consumedStandaloneLines,
+            handledVerticalLabelLines,
+            ref sawInvalidSubtotal,
+            ref sawInvalidTax,
+            ref sawInvalidTotal);
+
+        // Analizar línea por línea para extraer exclusivamente importes explícitamente etiquetados.
+        // Política OCR-02 / REC-OCR-01: nunca fabricar subtotal, IGV ni total por división entre 1.18, tasa asumida o resta.
         for (var i = 0; i < lines.Count; i++)
         {
+            if (handledVerticalLabelLines.Contains(i))
+            {
+                continue;
+            }
+
             var line = lines[i];
 
-            // 1. Subtotal / Op. Gravada / Monto Neto
+            // 1. Subtotal / Op. Gravada / Operaciones Gravadas / Base Imponible / Valor de Venta
             var subMatch = SubtotalLineRegex().Match(line);
-            if (subMatch.Success &&
-                !line.Contains("EXONERAD", StringComparison.OrdinalIgnoreCase) &&
-                !line.Contains("INAFECT", StringComparison.OrdinalIgnoreCase))
+            if (subMatch.Success && !IsExcludedSubtotalMatch(line, subMatch))
             {
-                var amount = ExtractAmountAfterKeyword(line, subMatch.Index + subMatch.Length, allowImplicitDotlessCents: true)
-                    ?? TryExtractAdjacentStandaloneAmount(lines, i, consumedStandaloneLines, allowImplicitDotlessCents: true);
-
-                if (amount is > 0)
+                var subSegment = SliceUntilNextSummaryLabel(line, subMatch.Index + subMatch.Length, isTaxLabel: false);
+                var subExtracted = ExtractStrictAmountFromSegment(
+                    subSegment,
+                    allowZero: true,
+                    isTaxSegment: false,
+                    out var subValue,
+                    out var subInvalidReason,
+                    out var subRawToken,
+                    out var subAmbiguousRateWarning);
+                if (!subExtracted && subInvalidReason is null && string.IsNullOrWhiteSpace(subRawToken))
                 {
-                    subtotal = amount;
-                    subtotalConf = 0.92;
+                    subValue = TryExtractAdjacentStandaloneAmount(lines, i, consumedStandaloneLines, allowZero: true, out subInvalidReason, out subRawToken);
+                    subExtracted = subValue.HasValue;
+                }
+
+                if (subExtracted && subValue is >= 0m)
+                {
+                    int priority = HighPrioritySubtotalRegex().IsMatch(subMatch.Value) ? 2 : 1;
+                    bool hasDec = subRawToken is not null && (subRawToken.Contains('.') || subRawToken.Contains(','));
+                    subtotalCandidates.Add(new AmountCandidate(subValue.Value, priority, priority == 2 ? 0.92 : 0.88, hasDec, false, subRawToken));
+                }
+                else if (subInvalidReason is not null)
+                {
+                    sawInvalidSubtotal = true;
+                    AddWarningOnce(receipt, $"Importe de Subtotal rechazado por formato/rango inválido ('{subRawToken}': {subInvalidReason}).");
                 }
             }
 
-            // 2. IGV / IVA
+            // 2. IGV / I.G.V. / IMPUESTO GENERAL A LAS VENTAS explícito
             var taxMatch = TaxLineRegex().Match(line);
-            if (taxMatch.Success)
+            if (taxMatch.Success && !IsExcludedTaxMatch(line, taxMatch))
             {
-                var amount = ExtractTaxAmountAfterKeyword(line, taxMatch.Index + taxMatch.Length, allowImplicitDotlessCents: true)
-                    ?? TryExtractAdjacentStandaloneAmount(lines, i, consumedStandaloneLines, allowImplicitDotlessCents: true);
-
-                if (amount.HasValue && amount.Value >= 0)
+                var taxSegment = SliceUntilNextSummaryLabel(line, taxMatch.Index + taxMatch.Length, isTaxLabel: true);
+                var taxSegmentWithoutPercent = PercentTokenRegex().Replace(taxSegment, " ");
+                var taxExtracted = ExtractStrictAmountFromSegment(
+                    taxSegmentWithoutPercent,
+                    allowZero: true,
+                    isTaxSegment: true,
+                    out var taxValue,
+                    out var taxInvalidReason,
+                    out var taxRawToken,
+                    out var taxAmbiguousRateWarning);
+                if (!taxExtracted && taxInvalidReason is null && string.IsNullOrWhiteSpace(taxRawToken))
                 {
-                    taxAmount = amount;
-                    taxConf = 0.92;
+                    taxValue = TryExtractAdjacentStandaloneAmount(lines, i, consumedStandaloneLines, allowZero: true, out taxInvalidReason, out taxRawToken);
+                    taxExtracted = taxValue.HasValue;
+                }
+
+                if (taxExtracted && taxValue.HasValue && taxValue.Value >= 0m)
+                {
+                    bool hasDec = taxRawToken is not null && (taxRawToken.Contains('.') || taxRawToken.Contains(','));
+                    double conf = taxAmbiguousRateWarning is not null ? 0.50 : 0.92;
+                    taxCandidates.Add(new AmountCandidate(taxValue.Value, 2, conf, hasDec, taxAmbiguousRateWarning is not null, taxRawToken));
+                    if (taxAmbiguousRateWarning is not null)
+                    {
+                        AddWarningOnce(receipt, taxAmbiguousRateWarning);
+                    }
+                }
+                else if (taxInvalidReason is not null)
+                {
+                    sawInvalidTax = true;
+                    AddWarningOnce(receipt, $"Importe de {profile.TaxLabel} rechazado por formato/rango inválido ('{taxRawToken}': {taxInvalidReason}).");
                 }
             }
 
-            // 3. Importe Total / Total a Pagar / Precio Venta / Total S/.
+            // 3. Importe Total / Total a Pagar / Total Neto Recibido / Total S/
             var totalMatch = TotalLineRegex().Match(line);
             if (totalMatch.Success && !IsExcludedTotalMatch(line, totalMatch))
             {
-                var amount = ExtractAmountAfterKeyword(line, totalMatch.Index + totalMatch.Length, allowImplicitDotlessCents: true)
-                    ?? ExtractLastAmountInLine(line, allowNoisyOcrDigits: true, allowImplicitDotlessCents: true)
-                    ?? TryExtractAdjacentStandaloneAmount(lines, i, consumedStandaloneLines, allowImplicitDotlessCents: true);
-
-                if (amount is > 0)
+                var totalSegment = SliceUntilNextSummaryLabel(line, totalMatch.Index + totalMatch.Length, isTaxLabel: false);
+                var totalExtracted = ExtractStrictAmountFromSegment(
+                    totalSegment,
+                    allowZero: false,
+                    isTaxSegment: false,
+                    out var totalValue,
+                    out var totalInvalidReason,
+                    out var totalRawToken,
+                    out _);
+                if (!totalExtracted && totalInvalidReason is null && string.IsNullOrWhiteSpace(totalRawToken))
                 {
-                    total = amount;
-                    totalConf = HighPriorityTotalRegex().IsMatch(line) ? 0.96 : 0.90;
+                    totalValue = TryExtractAdjacentStandaloneAmount(lines, i, consumedStandaloneLines, allowZero: false, out totalInvalidReason, out totalRawToken);
+                    totalExtracted = totalValue.HasValue;
+                }
+
+                if (totalExtracted && totalValue is > 0m)
+                {
+                    int priority = GetTotalLabelPriority(line, totalMatch.Value);
+                    double conf = priority switch
+                    {
+                        3 => 0.95,
+                        2 => 0.92,
+                        _ => 0.88
+                    };
+                    bool hasDec = totalRawToken is not null && (totalRawToken.Contains('.') || totalRawToken.Contains(','));
+                    totalCandidates.Add(new AmountCandidate(totalValue.Value, priority, conf, hasDec, false, totalRawToken));
+                }
+                else if (totalInvalidReason is not null)
+                {
+                    sawInvalidTotal = true;
+                    AddWarningOnce(receipt, $"Importe Total rechazado por formato/rango inválido ('{totalRawToken}': {totalInvalidReason}).");
                 }
             }
         }
 
-        // 4. Respaldo desde el importe en letras ("SON: NUEVE Y 00/100 SOLES") si el Total numérico no se pudo leer
+        var (subtotal, subtotalConf, subtotalConflict) = ResolveAmountCandidates(subtotalCandidates, "Subtotal", receipt);
+        var (total, totalConf, totalConflict) = ResolveAmountCandidates(totalCandidates, "Total", receipt);
+
+        // Validar candidatos de IGV ambiguos sin separador decimal (ej. "IGV 137" en comprobante de Total 9.00)
+        // y desambiguar tasa omitida sin % (ej. "IGV 18 2.50") usando únicamente evidencia del documento sin fabricar importes.
+        if (taxCandidates.Count > 0)
+        {
+            for (var idx = taxCandidates.Count - 1; idx >= 0; idx--)
+            {
+                var cand = taxCandidates[idx];
+
+                // Caso REG-OCR-04 ("IGV 137"): entero de 3+ dígitos sin separador decimal.
+                // Nunca insertar separadores decimales arbitrarios ni asumir 1.37 / 13.70 / 137.00 sin evidencia.
+                if (!cand.HasExplicitDecimals && cand.Value >= 100m)
+                {
+                    bool verifiedByExactSum = subtotal.HasValue && total.HasValue &&
+                                              Math.Abs((subtotal.Value + cand.Value) - total.Value) <= 0.01m;
+                    if (!verifiedByExactSum)
+                    {
+                        if (total.HasValue && cand.Value >= total.Value)
+                        {
+                            sawInvalidTax = true;
+                            AddWarningOnce(receipt, $"Importe de {profile.TaxLabel} ambiguo sin separador decimal ('{cand.RawToken ?? cand.Value.ToString(CultureInfo.InvariantCulture)}'); requiere revisión.");
+                            taxCandidates.RemoveAt(idx);
+                            continue;
+                        }
+
+                        // Menor al total pero entero >= 100 sin decimales y sin suma verificada: conservar con confianza baja y advertencia.
+                        taxCandidates[idx] = cand with { Confidence = Math.Min(cand.Confidence, 0.50) };
+                        AddWarningOnce(receipt, $"Importe de {profile.TaxLabel} sin separador decimal ('{cand.RawToken ?? cand.Value.ToString(CultureInfo.InvariantCulture)}') es ambiguo; requiere revisión.");
+                    }
+                }
+
+                // Caso REG-OCR-04 ("IGV 18 2.50" donde OCR omitió %): si el candidato decimal tiene soporte contextual,
+                // restaurar confianza normal y limpiar advertencia de ambigüedad; si no, mantenerlo dudoso (0.50).
+                if (cand.WasRateSkipped)
+                {
+                    bool supportedByTotal = (total.HasValue && 18m >= total.Value && cand.Value < total.Value) ||
+                                            (subtotal.HasValue && total.HasValue && Math.Abs((subtotal.Value + cand.Value) - total.Value) <= 0.01m);
+                    if (supportedByTotal)
+                    {
+                        taxCandidates[idx] = cand with { Confidence = 0.88 };
+                        receipt.ValidationWarnings.RemoveAll(w => w.Contains("Posible confusión entre tasa tributaria", StringComparison.OrdinalIgnoreCase));
+                    }
+                }
+            }
+        }
+
+        var (taxAmount, taxConf, taxConflict) = ResolveAmountCandidates(taxCandidates, profile.TaxLabel, receipt);
+
+        // 4. Respaldo desde el importe explícito en letras ("SON: NUEVE Y 00/100 SOLES") si no hubo Total numérico ni Total inválido
         var wordsTotal = TryExtractAmountFromSpanishWords(lines);
-        if ((!total.HasValue || total.Value <= 0) && wordsTotal is > 0)
+        if (wordsTotal.HasValue && (!IsValidAuthorizedAmount(wordsTotal.Value, allowZero: false)))
+        {
+            wordsTotal = null;
+        }
+
+        if (!total.HasValue && !sawInvalidTotal && wordsTotal is > 0m)
         {
             total = wordsTotal;
             totalConf = 0.88;
         }
+        else if (wordsTotal is > 0m && total.HasValue && Math.Abs(total.Value - wordsTotal.Value) > 0.01m)
+        {
+            // No sobrescribir silenciosamente usando 18%; advertir discrepancia y reducir confianza.
+            totalConf = Math.Min(totalConf, 0.60);
+            AddWarningOnce(receipt, $"Discrepancia entre el Total numérico ({total.Value:0.00}) y el importe en letras ({wordsTotal.Value:0.00}); requiere revisión.");
+        }
 
-        // 5. Respaldo desde medios de pago explícitos ("YAPE 9.00", "PLIN 9.00", "PAGOS REALIZADOS ... 9.00") si el Total aún falta
-        if (!total.HasValue || total.Value <= 0)
+        // 5. Respaldo desde medios de pago explícitos ("YAPE 9.00", "PLIN 9.00", "PAGOS REALIZADOS ... 9.00") solo si no hubo Total numérico ni inválido
+        if (!total.HasValue && !sawInvalidTotal)
         {
             var paymentTotal = TryExtractPaymentLineAmount(lines);
-            if (paymentTotal is > 0)
+            if (paymentTotal is > 0m && IsValidAuthorizedAmount(paymentTotal.Value, allowZero: false))
             {
                 total = paymentTotal;
                 totalConf = 0.85;
             }
         }
 
-        // 6. Respaldo desde la suma de ítems si se detectaron ítems con precio pero el Total no fue legible
-        if ((!total.HasValue || total.Value <= 0) && receipt.Items.Count > 0)
+        // 6. Respaldo desde la suma de ítems únicamente cuando no existió Total ni Subtotal ni IGV (evita fabricar Total en OCR-F19)
+        if (!total.HasValue && !sawInvalidTotal && !subtotal.HasValue && !taxAmount.HasValue && receipt.Items.Count > 0)
         {
-            var itemsSum = receipt.Items.Sum(it => it.TotalPrice);
-            if (itemsSum > 0)
+            var itemsSum = Math.Round(receipt.Items.Sum(it => it.TotalPrice), 2, MidpointRounding.AwayFromZero);
+            if (itemsSum > 0m && IsValidAuthorizedAmount(itemsSum, allowZero: false))
             {
-                total = Math.Round(itemsSum, 2);
-                totalConf = 0.82;
+                total = itemsSum;
+                totalConf = 0.80;
             }
         }
 
-        // 7. Si el importe en letras (SON:) existe y difiere de un Total corrupto por ruido OCR, pero coincide con (Subtotal+IGV) o con el medio de pago, corregir Total
-        if (wordsTotal is > 0 && total.HasValue && Math.Abs(total.Value - wordsTotal.Value) > 0.50m)
-        {
-            if (taxAmount.HasValue && Math.Abs(Math.Round((wordsTotal.Value - taxAmount.Value) * profile.DefaultTaxRate, 2) - taxAmount.Value) <= 0.10m)
-            {
-                total = wordsTotal;
-                totalConf = 0.94;
-            }
-        }
+        // 7. Si hubo rechazo de importe inválido y ningún candidato válido lo reemplazó, asegurar confianza 0.0
+        if (sawInvalidSubtotal && !subtotal.HasValue) subtotalConf = 0.0;
+        if (sawInvalidTax && !taxAmount.HasValue) taxConf = 0.0;
+        if (sawInvalidTotal && !total.HasValue) totalConf = 0.0;
 
-        // 8. Autocuración si uno de los montos (ej. Subtotal leído como "63.00" en vez de "7.63") contradice a los otros dos que sí guardan relación exacta de IGV 18%
-        if (profile.DefaultTaxRate > 0)
-        {
-            var rate = profile.DefaultTaxRate;
-            if (total is > 0 && taxAmount is > 0 && taxAmount.Value < total.Value)
-            {
-                var expectedSubFromTotalAndTax = Math.Round(total.Value - taxAmount.Value, 2);
-                var expectedTaxForThatSub = Math.Round(expectedSubFromTotalAndTax * rate, 2);
-                if (Math.Abs(expectedTaxForThatSub - taxAmount.Value) <= 0.08m &&
-                    (!subtotal.HasValue || Math.Abs(subtotal.Value - expectedSubFromTotalAndTax) > 0.15m))
-                {
-                    subtotal = expectedSubFromTotalAndTax;
-                    subtotalConf = 0.94;
-                }
-            }
-
-            if (total is > 0 && subtotal is > 0 && subtotal.Value < total.Value)
-            {
-                var expectedTotalFromSub = Math.Round(subtotal.Value * (1m + rate), 2);
-                if (Math.Abs(expectedTotalFromSub - total.Value) <= 0.08m)
-                {
-                    var expectedTax = Math.Round(total.Value - subtotal.Value, 2);
-                    if (!taxAmount.HasValue || Math.Abs(taxAmount.Value - expectedTax) > 0.15m)
-                    {
-                        taxAmount = expectedTax;
-                        taxConf = 0.94;
-                    }
-                }
-            }
-
-            if (subtotal is > 0 && taxAmount is > 0)
-            {
-                var expectedTaxFromSub = Math.Round(subtotal.Value * rate, 2);
-                if (Math.Abs(expectedTaxFromSub - taxAmount.Value) <= 0.08m)
-                {
-                    var expectedTotal = Math.Round(subtotal.Value + taxAmount.Value, 2);
-                    if (!total.HasValue || Math.Abs(total.Value - expectedTotal) > 0.15m)
-                    {
-                        total = expectedTotal;
-                        totalConf = 0.94;
-                    }
-                }
-            }
-        }
-
-        // 9. Validación cruzada matemática e inferencia de campos faltantes
-        if (total.HasValue && subtotal.HasValue && !taxAmount.HasValue && total.Value >= subtotal.Value)
-        {
-            var diff = Math.Round(total.Value - subtotal.Value, 2);
-            if (diff >= 0 && Math.Abs(diff - Math.Round(subtotal.Value * profile.DefaultTaxRate, 2)) <= 0.15m)
-            {
-                taxAmount = diff;
-                taxConf = 0.88;
-            }
-        }
-        else if (total.HasValue && taxAmount.HasValue && !subtotal.HasValue && total.Value > taxAmount.Value)
-        {
-            subtotal = Math.Round(total.Value - taxAmount.Value, 2);
-            subtotalConf = 0.88;
-        }
-        else if (!total.HasValue && subtotal.HasValue && taxAmount.HasValue)
-        {
-            total = Math.Round(subtotal.Value + taxAmount.Value, 2);
-            totalConf = 0.86;
-        }
-
-        // Si el Total es conocido pero Subtotal o IGV aún faltan (o quedaron inconsistentes), calcularlos siempre a partir del Total (18% IGV)
-        if (total is > 0 && profile.DefaultTaxRate > 0 && (!subtotal.HasValue || !taxAmount.HasValue))
-        {
-            var calculatedSubtotal = Math.Round(total.Value / (1m + profile.DefaultTaxRate), 2);
-            var calculatedTax = Math.Round(total.Value - calculatedSubtotal, 2);
-            if (!subtotal.HasValue)
-            {
-                subtotal = calculatedSubtotal;
-                subtotalConf = 0.82;
-            }
-
-            if (!taxAmount.HasValue)
-            {
-                taxAmount = calculatedTax;
-                taxConf = 0.82;
-            }
-        }
-
-        // 10. Si tenemos los tres montos, verificamos consistencia matemática: Subtotal + Impuesto ≈ Total
-        if (subtotal.HasValue && taxAmount.HasValue && total.HasValue)
-        {
-            var expectedTotal = subtotal.Value + taxAmount.Value;
-            var discrepancy = Math.Abs(total.Value - expectedTotal);
-            var hasOtherCharges = OtherChargesRegex().IsMatch(fullText);
-
-            if (discrepancy <= 0.08m)
-            {
-                subtotalConf = Math.Max(subtotalConf, 0.97);
-                taxConf = Math.Max(taxConf, 0.97);
-                totalConf = Math.Max(totalConf, 0.98);
-            }
-            else if (!hasOtherCharges && discrepancy > 0.20m)
-            {
-                // Si Total es confiable, reconstruir Subtotal e IGV desde el Total para no dejar valores corruptos
-                if (totalConf >= 0.85 && profile.DefaultTaxRate > 0)
-                {
-                    subtotal = Math.Round(total.Value / (1m + profile.DefaultTaxRate), 2);
-                    taxAmount = Math.Round(total.Value - subtotal.Value, 2);
-                    subtotalConf = 0.85;
-                    taxConf = 0.85;
-                }
-                else
-                {
-                    subtotalConf = Math.Min(subtotalConf, 0.60);
-                    taxConf = Math.Min(taxConf, 0.60);
-                    totalConf = Math.Min(totalConf, 0.65);
-                    receipt.ValidationWarnings.Add(
-                        $"La suma de Subtotal ({subtotal.Value:0.00}) + {profile.TaxLabel} ({taxAmount.Value:0.00}) = {expectedTotal:0.00} no coincide con el Total ({total.Value:0.00}).");
-                }
-            }
-        }
-
+        // 8. Validación de coherencia estrictamente NO mutante (sin fabricar faltantes, sin sobrescribir, sin elevar confianza)
         receipt.Subtotal = subtotal;
         receipt.TaxAmount = taxAmount;
         receipt.Total = total;
 
-        receipt.FieldConfidences[ReceiptFieldNames.Subtotal] = subtotalConf;
-        receipt.FieldConfidences[ReceiptFieldNames.TaxAmount] = taxConf;
-        receipt.FieldConfidences[ReceiptFieldNames.Total] = totalConf;
+        receipt.FieldConfidences[ReceiptFieldNames.Subtotal] = subtotal.HasValue ? subtotalConf : 0.0;
+        receipt.FieldConfidences[ReceiptFieldNames.TaxAmount] = taxAmount.HasValue ? taxConf : 0.0;
+        receipt.FieldConfidences[ReceiptFieldNames.Total] = total.HasValue ? totalConf : 0.0;
+
+        ValidateFinancialCoherenceWithoutMutation(fullText, profile, receipt, subtotalConflict || taxConflict || totalConflict);
+    }
+
+    private static void TryExtractVerticalSummaryBlocks(
+        IReadOnlyList<string> lines,
+        ICountryReceiptProfile profile,
+        ReceiptData receipt,
+        List<AmountCandidate> subtotalCandidates,
+        List<AmountCandidate> taxCandidates,
+        List<AmountCandidate> totalCandidates,
+        HashSet<int> consumedStandaloneLines,
+        HashSet<int> handledVerticalLabelLines,
+        ref bool sawInvalidSubtotal,
+        ref bool sawInvalidTax,
+        ref bool sawInvalidTotal)
+    {
+        for (var i = 0; i < lines.Count; i++)
+        {
+            var firstSlot = ClassifyLabelOnlySummaryLine(lines[i]);
+            if (firstSlot == VerticalSummarySlotKind.None)
+            {
+                continue;
+            }
+
+            var blockSlots = new List<(int LineIndex, VerticalSummarySlotKind Kind, string Line)> { (i, firstSlot, lines[i]) };
+            int j = i + 1;
+            while (j < lines.Count)
+            {
+                var nextSlot = ClassifyLabelOnlySummaryLine(lines[j]);
+                if (nextSlot == VerticalSummarySlotKind.None)
+                {
+                    break;
+                }
+
+                blockSlots.Add((j, nextSlot, lines[j]));
+                j++;
+            }
+
+            // Solo aplica si existen al menos 2 etiquetas consecutivas apiladas sin importe en su misma línea.
+            if (blockSlots.Count < 2)
+            {
+                continue;
+            }
+
+            // Contar los importes independientes inmediatamente posteriores al bloque de etiquetas.
+            var amountRows = new List<(int LineIndex, decimal? Value, string? InvalidReason, string? RawToken)>();
+            int k = j;
+            while (k < lines.Count && !consumedStandaloneLines.Contains(k))
+            {
+                if (TryExtractStrictStandaloneLineAmount(lines[k], allowZero: true, out var val, out var reason, out var token))
+                {
+                    amountRows.Add((k, val, null, token));
+                    k++;
+                }
+                else if (reason is not null)
+                {
+                    amountRows.Add((k, null, reason, token));
+                    k++;
+                }
+                else
+                {
+                    break;
+                }
+            }
+
+            if (amountRows.Count == 0)
+            {
+                i = j - 1;
+                continue;
+            }
+
+            // Marcar las etiquetas del bloque para que el lazo línea por línea no asocie erróneamente
+            // el primer importe del bloque (Subtotal) a la última etiqueta (Total).
+            foreach (var slot in blockSlots)
+            {
+                handledVerticalLabelLines.Add(slot.LineIndex);
+            }
+
+            if (amountRows.Count != blockSlots.Count)
+            {
+                // Bloque vertical ambiguo (N etiquetas != M importes): no adivinar ni fabricar.
+                foreach (var row in amountRows)
+                {
+                    consumedStandaloneLines.Add(row.LineIndex);
+                }
+
+                AddWarningOnce(
+                    receipt,
+                    $"Bloque vertical de resumen tributario ambiguo ({blockSlots.Count} etiquetas frente a {amountRows.Count} importes); requiere revisión.");
+                sawInvalidSubtotal = sawInvalidSubtotal || blockSlots.Any(s => s.Kind == VerticalSummarySlotKind.Subtotal);
+                sawInvalidTax = sawInvalidTax || blockSlots.Any(s => s.Kind == VerticalSummarySlotKind.Tax);
+                sawInvalidTotal = sawInvalidTotal || blockSlots.Any(s => s.Kind == VerticalSummarySlotKind.Total);
+                i = k - 1;
+                continue;
+            }
+
+            // Emparejamiento 1-a-1 determinista por orden posicional exacto.
+            for (var idx = 0; idx < blockSlots.Count; idx++)
+            {
+                var slot = blockSlots[idx];
+                var row = amountRows[idx];
+                consumedStandaloneLines.Add(row.LineIndex);
+
+                bool hasDec = row.RawToken is not null && (row.RawToken.Contains('.') || row.RawToken.Contains(','));
+
+                switch (slot.Kind)
+                {
+                    case VerticalSummarySlotKind.Subtotal:
+                        if (row.Value is >= 0m)
+                        {
+                            subtotalCandidates.Add(new AmountCandidate(row.Value.Value, 2, 0.88, hasDec, false, row.RawToken));
+                        }
+                        else if (row.InvalidReason is not null)
+                        {
+                            sawInvalidSubtotal = true;
+                            AddWarningOnce(receipt, $"Importe de Subtotal rechazado por formato/rango inválido ('{row.RawToken}': {row.InvalidReason}).");
+                        }
+                        break;
+
+                    case VerticalSummarySlotKind.Tax:
+                        if (row.Value is >= 0m)
+                        {
+                            taxCandidates.Add(new AmountCandidate(row.Value.Value, 2, 0.88, hasDec, false, row.RawToken));
+                        }
+                        else if (row.InvalidReason is not null)
+                        {
+                            sawInvalidTax = true;
+                            AddWarningOnce(receipt, $"Importe de {profile.TaxLabel} rechazado por formato/rango inválido ('{row.RawToken}': {row.InvalidReason}).");
+                        }
+                        break;
+
+                    case VerticalSummarySlotKind.Total:
+                        if (row.Value is > 0m)
+                        {
+                            int prio = GetTotalLabelPriority(slot.Line, slot.Line);
+                            totalCandidates.Add(new AmountCandidate(row.Value.Value, prio, 0.90, hasDec, false, row.RawToken));
+                        }
+                        else
+                        {
+                            sawInvalidTotal = true;
+                            if (row.InvalidReason is not null)
+                            {
+                                AddWarningOnce(receipt, $"Importe Total rechazado por formato/rango inválido ('{row.RawToken}': {row.InvalidReason}).");
+                            }
+                        }
+                        break;
+                }
+            }
+
+            i = k - 1;
+        }
+    }
+
+    private static VerticalSummarySlotKind ClassifyLabelOnlySummaryLine(string line)
+    {
+        if (string.IsNullOrWhiteSpace(line))
+        {
+            return VerticalSummarySlotKind.None;
+        }
+
+        // Verificar si es etiqueta de Subtotal, IGV, Total u otro concepto de resumen SIN importe en la misma línea.
+        var subMatch = SubtotalLineRegex().Match(line);
+        if (subMatch.Success && !IsExcludedSubtotalMatch(line, subMatch))
+        {
+            var tail = SliceUntilNextSummaryLabel(line, subMatch.Index + subMatch.Length, isTaxLabel: false);
+            return IsEmptyOrQualifierOnlySegment(tail) ? VerticalSummarySlotKind.Subtotal : VerticalSummarySlotKind.None;
+        }
+
+        var taxMatch = TaxLineRegex().Match(line);
+        if (taxMatch.Success && !IsExcludedTaxMatch(line, taxMatch))
+        {
+            var tail = PercentTokenRegex().Replace(SliceUntilNextSummaryLabel(line, taxMatch.Index + taxMatch.Length, isTaxLabel: true), " ");
+            return IsEmptyOrQualifierOnlySegment(tail) ? VerticalSummarySlotKind.Tax : VerticalSummarySlotKind.None;
+        }
+
+        var totalMatch = TotalLineRegex().Match(line);
+        if (totalMatch.Success && !IsExcludedTotalMatch(line, totalMatch))
+        {
+            var tail = SliceUntilNextSummaryLabel(line, totalMatch.Index + totalMatch.Length, isTaxLabel: false);
+            return IsEmptyOrQualifierOnlySegment(tail) ? VerticalSummarySlotKind.Total : VerticalSummarySlotKind.None;
+        }
+
+        if (NonSubtotalConceptRegex().IsMatch(line) || OtherChargesRegex().IsMatch(line))
+        {
+            var cleaned = PercentTokenRegex().Replace(line, " ");
+            if (!StrictAmountTokenCandidateRegex().IsMatch(NormalizeNoisyAmountSegment(cleaned)))
+            {
+                return VerticalSummarySlotKind.OtherSummary;
+            }
+        }
+
+        return VerticalSummarySlotKind.None;
+    }
+
+    private static bool IsEmptyOrQualifierOnlySegment(string segment)
+    {
+        if (string.IsNullOrWhiteSpace(segment))
+        {
+            return true;
+        }
+
+        var normalized = NormalizeNoisyAmountSegment(segment);
+        if (StrictAmountTokenCandidateRegex().IsMatch(normalized))
+        {
+            return false;
+        }
+
+        return string.IsNullOrWhiteSpace(StripCurrencyAndSeparators(normalized));
+    }
+
+    private static (decimal? Value, double Confidence, bool HasConflict) ResolveAmountCandidates(
+        List<AmountCandidate> candidates,
+        string fieldLabel,
+        ReceiptData receipt)
+    {
+        if (candidates.Count == 0)
+        {
+            return (null, 0.0, false);
+        }
+
+        var distinctAll = candidates.Select(c => c.Value).Distinct().ToList();
+        if (distinctAll.Count == 1)
+        {
+            var best = candidates.OrderByDescending(c => c.Priority).ThenByDescending(c => c.Confidence).First();
+            return (best.Value, best.Confidence, false);
+        }
+
+        var maxPriority = candidates.Max(c => c.Priority);
+        var topPriorityCandidates = candidates.Where(c => c.Priority == maxPriority).ToList();
+        var distinctTop = topPriorityCandidates.Select(c => c.Value).Distinct().ToList();
+
+        if (distinctTop.Count == 1)
+        {
+            var best = topPriorityCandidates[^1];
+            return (best.Value, best.Confidence, false);
+        }
+
+        // Múltiples candidatos distintos con igual prioridad máxima: NO seleccionar por heurística de IGV 18%.
+        // Conservar selección determinista (último candidato de mayor prioridad) con confianza reducida y advertencia explícita.
+        var selected = topPriorityCandidates[^1];
+        var formatted = string.Join(", ", distinctTop.Select(v => v.ToString("0.00", CultureInfo.InvariantCulture)));
+        AddWarningOnce(receipt, $"Se detectaron múltiples candidatos incompatibles para {fieldLabel} ({formatted}); requiere revisión.");
+        return (selected.Value, Math.Min(selected.Confidence, 0.50), true);
+    }
+
+    private static void ValidateFinancialCoherenceWithoutMutation(
+        string fullText,
+        ICountryReceiptProfile profile,
+        ReceiptData receipt,
+        bool hasCandidateConflict)
+    {
+        var subtotal = receipt.Subtotal;
+        var taxAmount = receipt.TaxAmount;
+        var total = receipt.Total;
+
+        var subtotalConf = receipt.GetFieldConfidence(ReceiptFieldNames.Subtotal);
+        var taxConf = receipt.GetFieldConfidence(ReceiptFieldNames.TaxAmount);
+        var totalConf = receipt.GetFieldConfidence(ReceiptFieldNames.Total);
+
+        // Un Recibo por Honorarios con IGV positivo reconocido explícitamente debe conservar el valor para que
+        // la validación financiera detecte la contradicción sin silenciarla ni reclasificar el documento.
+        if (receipt.DocumentType == ReceiptDocumentType.ReciboPorHonorarios && taxAmount is > 0m)
+        {
+            taxConf = Math.Min(taxConf, 0.50);
+            AddWarningOnce(receipt, $"Se reconoció {profile.TaxLabel} positivo ({taxAmount.Value:0.00}) en un Recibo por Honorarios; requiere revisión.");
+        }
+
+        if (subtotal.HasValue && total.HasValue && subtotal.Value > total.Value)
+        {
+            subtotalConf = Math.Min(subtotalConf, 0.55);
+            totalConf = Math.Min(totalConf, 0.65);
+            AddWarningOnce(receipt, $"El Subtotal reconocido ({subtotal.Value:0.00}) supera el Total ({total.Value:0.00}).");
+        }
+
+        if (taxAmount is > 0m && total.HasValue && taxAmount.Value >= total.Value)
+        {
+            taxConf = Math.Min(taxConf, 0.55);
+            totalConf = Math.Min(totalConf, 0.65);
+            AddWarningOnce(receipt, $"El {profile.TaxLabel} reconocido ({taxAmount.Value:0.00}) es igual o superior al Total ({total.Value:0.00}).");
+        }
+
+        if (subtotal.HasValue && taxAmount.HasValue && total.HasValue)
+        {
+            var expectedTotal = subtotal.Value + taxAmount.Value;
+            var discrepancy = Math.Abs(total.Value - expectedTotal);
+
+            if (discrepancy > 0.01m)
+            {
+                subtotalConf = Math.Min(subtotalConf, 0.60);
+                taxConf = Math.Min(taxConf, 0.60);
+                totalConf = Math.Min(totalConf, 0.65);
+                AddWarningOnce(
+                    receipt,
+                    $"La suma de Subtotal ({subtotal.Value:0.00}) + {profile.TaxLabel} ({taxAmount.Value:0.00}) = {expectedTotal:0.00} no coincide con el Total ({total.Value:0.00}).");
+            }
+            else if (discrepancy == 0.01m && !HasOneCentRoundingEvidence(subtotal.Value, taxAmount.Value, total.Value))
+            {
+                subtotalConf = Math.Min(subtotalConf, 0.65);
+                taxConf = Math.Min(taxConf, 0.65);
+                totalConf = Math.Min(totalConf, 0.68);
+                AddWarningOnce(
+                    receipt,
+                    $"La suma de Subtotal ({subtotal.Value:0.00}) + {profile.TaxLabel} ({taxAmount.Value:0.00}) difiere en 0.01 del Total ({total.Value:0.00}) sin evidencia de redondeo.");
+            }
+        }
+
+        // Nunca elevar confianza por coherencia aritmética ni sobreponerla a conflictos previos.
+        if (hasCandidateConflict)
+        {
+            if (subtotal.HasValue) subtotalConf = Math.Min(subtotalConf, 0.70);
+            if (taxAmount.HasValue) taxConf = Math.Min(taxConf, 0.70);
+            if (total.HasValue) totalConf = Math.Min(totalConf, 0.70);
+        }
+
+        receipt.FieldConfidences[ReceiptFieldNames.Subtotal] = subtotal.HasValue ? subtotalConf : 0.0;
+        receipt.FieldConfidences[ReceiptFieldNames.TaxAmount] = taxAmount.HasValue ? taxConf : 0.0;
+        receipt.FieldConfidences[ReceiptFieldNames.Total] = total.HasValue ? totalConf : 0.0;
+    }
+
+    private static bool HasOneCentRoundingEvidence(decimal subtotal, decimal taxAmount, decimal total)
+    {
+        if (subtotal <= 0m || taxAmount <= 0m || total <= 0m)
+        {
+            return false;
+        }
+
+        if (Math.Abs((subtotal + taxAmount) - total) != 0.01m)
+        {
+            return false;
+        }
+
+        return MatchesSubCentRoundingForRate(subtotal, taxAmount, 0.18m) ||
+               MatchesSubCentRoundingForRate(subtotal, taxAmount, 0.10m);
+    }
+
+    private static bool MatchesSubCentRoundingForRate(decimal subtotal, decimal taxAmount, decimal rate)
+    {
+        var exact = subtotal * rate;
+        if (decimal.Round(exact, 2, MidpointRounding.AwayFromZero) == exact)
+        {
+            return false;
+        }
+
+        var rounded = decimal.Round(exact, 2, MidpointRounding.AwayFromZero);
+        return Math.Abs(rounded - taxAmount) <= 0.01m;
+    }
+
+    private static int GetTotalLabelPriority(string line, string matchedLabel)
+    {
+        if (HighestPriorityTotalRegex().IsMatch(line) || HighestPriorityTotalRegex().IsMatch(matchedLabel))
+        {
+            return 3;
+        }
+
+        if (MediumPriorityTotalRegex().IsMatch(line) || MediumPriorityTotalRegex().IsMatch(matchedLabel))
+        {
+            return 2;
+        }
+
+        return 1;
+    }
+
+    private static void AddWarningOnce(ReceiptData receipt, string message)
+    {
+        if (!receipt.ValidationWarnings.Any(w => string.Equals(w, message, StringComparison.Ordinal)))
+        {
+            receipt.ValidationWarnings.Add(message);
+        }
     }
 
     private static List<ReceiptItem> ExtractItems(
@@ -1311,6 +1862,32 @@ public partial class ReceiptParserService : IReceiptParser
         receipt.DoubtfulFields.Clear();
         var threshold = _options.ConfidenceThreshold;
 
+        // Garantizar que ningún campo ausente o desconocido conserve una confianza artificial alta.
+        if (receipt.DocumentType == ReceiptDocumentType.Unknown)
+        {
+            receipt.FieldConfidences[ReceiptFieldNames.DocumentType] = 0.0;
+        }
+
+        if (!receipt.Subtotal.HasValue)
+        {
+            receipt.FieldConfidences[ReceiptFieldNames.Subtotal] = 0.0;
+        }
+
+        if (!receipt.TaxAmount.HasValue)
+        {
+            receipt.FieldConfidences[ReceiptFieldNames.TaxAmount] = 0.0;
+        }
+
+        if (!receipt.Total.HasValue || receipt.Total.Value <= 0m)
+        {
+            receipt.FieldConfidences[ReceiptFieldNames.Total] = 0.0;
+        }
+
+        if (string.IsNullOrWhiteSpace(receipt.Currency))
+        {
+            receipt.FieldConfidences[ReceiptFieldNames.Currency] = 0.0;
+        }
+
         string[] coreFields =
         [
             ReceiptFieldNames.DocumentType,
@@ -1352,9 +1929,17 @@ public partial class ReceiptParserService : IReceiptParser
             receipt.DoubtfulFields.Add(ReceiptFieldNames.IssueDate);
         }
 
-        if (!receipt.Total.HasValue || receipt.Total.Value <= 0)
+        if (!receipt.Total.HasValue || receipt.Total.Value <= 0m)
         {
             receipt.DoubtfulFields.Add(ReceiptFieldNames.Total);
+        }
+
+        if (string.IsNullOrWhiteSpace(receipt.Currency) ||
+            receipt.GetFieldConfidence(ReceiptFieldNames.Currency) < threshold ||
+            (!string.Equals(receipt.Currency, "PEN", StringComparison.OrdinalIgnoreCase) &&
+             !string.Equals(receipt.Currency, "USD", StringComparison.OrdinalIgnoreCase)))
+        {
+            receipt.DoubtfulFields.Add(ReceiptFieldNames.Currency);
         }
 
         var scores = coreFields.Select(receipt.GetFieldConfidence).ToList();
@@ -1404,6 +1989,8 @@ public partial class ReceiptParserService : IReceiptParser
         if (line.Contains("BOLETA", StringComparison.OrdinalIgnoreCase) ||
             line.Contains("B0LETA", StringComparison.OrdinalIgnoreCase) ||
             line.Contains("FACTURA", StringComparison.OrdinalIgnoreCase) ||
+            line.Contains("RECIBO POR HONORARIOS", StringComparison.OrdinalIgnoreCase) ||
+            line.Contains("RECIBO DE HONORARIOS", StringComparison.OrdinalIgnoreCase) ||
             line.Contains("NOTA DE CR", StringComparison.OrdinalIgnoreCase) ||
             line.Contains("R.U.C", StringComparison.OrdinalIgnoreCase) ||
             line.Contains("RUC:", StringComparison.OrdinalIgnoreCase) ||
@@ -1429,13 +2016,83 @@ public partial class ReceiptParserService : IReceiptParser
         return false;
     }
 
+    private static bool IsExcludedSubtotalMatch(string line, Match subMatch)
+    {
+        var prefix = line[..subMatch.Index];
+        var matched = subMatch.Value;
+        var after = line[(subMatch.Index + subMatch.Length)..];
+
+        if (line.Contains("EXONERAD", StringComparison.OrdinalIgnoreCase) ||
+            line.Contains("INAFECT", StringComparison.OrdinalIgnoreCase) ||
+            line.Contains("GRATUIT", StringComparison.OrdinalIgnoreCase) ||
+            line.Contains("NO GRAVAD", StringComparison.OrdinalIgnoreCase) ||
+            line.Contains("RETENCION", StringComparison.OrdinalIgnoreCase) ||
+            line.Contains("RETENCIÓN", StringComparison.OrdinalIgnoreCase) ||
+            line.Contains("PERCEPCION", StringComparison.OrdinalIgnoreCase) ||
+            line.Contains("PERCEPCIÓN", StringComparison.OrdinalIgnoreCase) ||
+            line.Contains("DESCUENTO", StringComparison.OrdinalIgnoreCase) ||
+            line.Contains("DSCTO", StringComparison.OrdinalIgnoreCase) ||
+            line.Contains("DCTO", StringComparison.OrdinalIgnoreCase))
+        {
+            // Permitir solo si la etiqueta explícita de subtotal aparece antes del concepto excluido en una fila multi-columna
+            var excludedPos = NonSubtotalConceptRegex().Match(line);
+            if (excludedPos.Success && excludedPos.Index <= subMatch.Index + subMatch.Length)
+            {
+                return true;
+            }
+        }
+
+        // Evitar confundir "TOTAL NETO RECIBIDO" / "NETO A PAGAR" / "NETO A RECIBIR" / "IMPORTE NETO" con Subtotal
+        if (matched.Contains("NETO", StringComparison.OrdinalIgnoreCase))
+        {
+            if (prefix.Contains("TOTAL", StringComparison.OrdinalIgnoreCase) ||
+                prefix.Contains("IMPORTE", StringComparison.OrdinalIgnoreCase) ||
+                after.TrimStart().StartsWith("RECIBID", StringComparison.OrdinalIgnoreCase) ||
+                after.TrimStart().StartsWith("A PAGAR", StringComparison.OrdinalIgnoreCase) ||
+                after.TrimStart().StartsWith("A RECIBIR", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsExcludedTaxMatch(string line, Match taxMatch)
+    {
+        // Si la línea pertenece a retención, percepción, descuento u otros tributos,
+        // excluir SOLO si el concepto excluido califica directamente al IGV (ej. "RETENCION IGV", "PERCEPCION DE IGV").
+        // Si ya hubo un importe numérico o separación columnar entre ambos (ej. "DESCUENTO 0.00   IGV 18.00"),
+        // el IGV corresponde a una columna/etiqueta independiente y debe reconocerse.
+        var prefix = line[..taxMatch.Index];
+        var nonTaxMatches = NonTaxConceptRegex().Matches(prefix);
+        if (nonTaxMatches.Count == 0)
+        {
+            return false;
+        }
+
+        var lastExcluded = nonTaxMatches[^1];
+        var between = prefix[(lastExcluded.Index + lastExcluded.Length)..];
+        if (between.Contains('|') ||
+            between.Contains('\t') ||
+            between.Contains("  ", StringComparison.Ordinal) ||
+            StrictAmountTokenCandidateRegex().IsMatch(NormalizeNoisyAmountSegment(between)))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
     private static bool IsExcludedTotalMatch(string line, Match totalMatch)
     {
         // Si la coincidencia es parte de "SUBTOTAL" / "SUB TOTAL" / "SUB-TOTAL", no es el Total final
         if (totalMatch.Index >= 3)
         {
-            var prefix = line[..totalMatch.Index].TrimEnd('-', ' ');
-            if (prefix.EndsWith("SUB", StringComparison.OrdinalIgnoreCase))
+            var prefix = line[..totalMatch.Index].TrimEnd('-', ' ', ':', '.');
+            if (prefix.EndsWith("SUB", StringComparison.OrdinalIgnoreCase) ||
+                TaxLineRegex().IsMatch(prefix) && TaxLineRegex().Matches(prefix)[^1] is Match lastTax &&
+                (lastTax.Index + lastTax.Length) >= prefix.Length - 6)
             {
                 return true;
             }
@@ -1447,7 +2104,332 @@ public partial class ReceiptParserService : IReceiptParser
                afterText.StartsWith("TOTAL CANT", StringComparison.OrdinalIgnoreCase) ||
                afterText.StartsWith("TOTAL PESO", StringComparison.OrdinalIgnoreCase) ||
                afterText.StartsWith("TOTAL DESCUENTO", StringComparison.OrdinalIgnoreCase) ||
-               afterText.StartsWith("TOTAL DSCTO", StringComparison.OrdinalIgnoreCase);
+               afterText.StartsWith("TOTAL DSCTO", StringComparison.OrdinalIgnoreCase) ||
+               afterText.StartsWith("TOTAL RETENCION", StringComparison.OrdinalIgnoreCase) ||
+               afterText.StartsWith("TOTAL RETENCIÓN", StringComparison.OrdinalIgnoreCase) ||
+               afterText.StartsWith("TOTAL PERCEPCION", StringComparison.OrdinalIgnoreCase) ||
+               afterText.StartsWith("TOTAL PERCEPCIÓN", StringComparison.OrdinalIgnoreCase) ||
+               afterText.StartsWith("TOTAL IGV", StringComparison.OrdinalIgnoreCase) ||
+               afterText.StartsWith("TOTAL I.G.V", StringComparison.OrdinalIgnoreCase) ||
+               afterText.StartsWith("TOTAL TRIBUTOS", StringComparison.OrdinalIgnoreCase) ||
+               afterText.StartsWith("TOTAL OP.", StringComparison.OrdinalIgnoreCase) ||
+               afterText.StartsWith("TOTAL OP ", StringComparison.OrdinalIgnoreCase) ||
+               afterText.StartsWith("TOTAL GRAVAD", StringComparison.OrdinalIgnoreCase) ||
+               afterText.StartsWith("TOTAL EXONERAD", StringComparison.OrdinalIgnoreCase) ||
+               afterText.StartsWith("TOTAL INAFECT", StringComparison.OrdinalIgnoreCase) ||
+               afterText.StartsWith("TOTAL GRATUIT", StringComparison.OrdinalIgnoreCase) ||
+               afterText.StartsWith("TOTAL VALOR VENTA", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string SliceUntilNextSummaryLabel(string line, int startIndex, bool isTaxLabel = false)
+    {
+        if (startIndex < 0 || startIndex >= line.Length)
+        {
+            return string.Empty;
+        }
+
+        var tail = line[startIndex..];
+
+        // En etiquetas compuestas como "IGV TOTAL: S/ 18.00", no cortar inmediatamente en "TOTAL".
+        int searchOffset = 0;
+        if (isTaxLabel)
+        {
+            var leadingTotalMatch = LeadingTaxTotalQualifierRegex().Match(tail);
+            if (leadingTotalMatch.Success)
+            {
+                tail = " " + tail[leadingTotalMatch.Length..];
+            }
+        }
+
+        var nextLabelMatch = NextSummaryKeywordRegex().Match(tail, searchOffset);
+        return nextLabelMatch.Success ? tail[..nextLabelMatch.Index] : tail;
+    }
+
+    private static bool ExtractStrictAmountFromSegment(
+        string segment,
+        bool allowZero,
+        bool isTaxSegment,
+        out decimal? value,
+        out string? invalidReason,
+        out string? rawToken,
+        out string? ambiguousRateWarning)
+    {
+        value = null;
+        invalidReason = null;
+        rawToken = null;
+        ambiguousRateWarning = null;
+
+        if (string.IsNullOrWhiteSpace(segment))
+        {
+            return false;
+        }
+
+        // Tratar un guion pegado directamente a la etiqueta ("IGV-18.00", "SUBTOTAL-100.00") como separador,
+        // conservando el signo negativo cuando exista espacio, ':' o moneda previa ("IGV: -18.00", "IGV -18.00", "IGV S/ -18.00").
+        var prepared = segment;
+        if (prepared.Length > 1 && prepared[0] == '-' && prepared[1] != '-')
+        {
+            prepared = " " + prepared[1..];
+        }
+
+        var normalized = NormalizeNoisyAmountSegment(prepared);
+
+        var validTokens = new List<(decimal Parsed, string Token, int MatchIndex, bool HasDecimals, bool HasCurrencyPrefix)>();
+
+        // Detectar tokens numéricos completos (incluyendo signo negativo/positivo, decimales y agrupadores)
+        // sin truncar más de dos decimales ni eliminar signos negativos reales.
+        foreach (Match match in StrictAmountTokenCandidateRegex().Matches(normalized))
+        {
+            var token = match.Groups[1].Value;
+            var endIdx = match.Index + match.Length;
+
+            // Ignorar porcentajes explícitos (ej. "18%", "8%", "10%")
+            if (endIdx < normalized.Length && normalized[endIdx] == '%')
+            {
+                continue;
+            }
+
+            // Ignorar notación científica o identificadores alfanuméricos pegados (ej. "1e3", "100abc")
+            if (endIdx < normalized.Length && char.IsLetter(normalized[endIdx]))
+            {
+                rawToken ??= token + normalized[endIdx];
+                invalidReason ??= "formato no numérico o científico";
+                continue;
+            }
+
+            // Permitir retirar puntuación terminal ajena al importe únicamente cuando el resto es un importe inequívoco con 2 decimales (ej. "18.00.").
+            var candidateToken = TrimSafeTerminalPunctuation(token, normalized, endIdx);
+
+            if (TryParseStrictMonetaryAmount(candidateToken, allowZero, out var parsed, out var reason))
+            {
+                bool hasDec = candidateToken.Contains('.') || candidateToken.Contains(',');
+                var beforeToken = normalized[..match.Index];
+                bool hasCurr = TrailingCurrencyBeforeTokenRegex().IsMatch(beforeToken);
+                validTokens.Add((parsed, candidateToken, match.Index, hasDec, hasCurr));
+
+                if (!isTaxSegment)
+                {
+                    value = parsed;
+                    invalidReason = null;
+                    rawToken = candidateToken;
+                    return true;
+                }
+
+                continue;
+            }
+
+            if (validTokens.Count == 0)
+            {
+                rawToken ??= token;
+                invalidReason ??= reason;
+                return false;
+            }
+        }
+
+        if (validTokens.Count > 0)
+        {
+            // Para líneas de IGV con 2 tokens donde el primero es una tasa conocida (18 o 10) sin '%' ni símbolo monetario
+            // y el segundo es un importe decimal (ej. "IGV 18   2.50" o "IGV (18) S/ 2.50"):
+            if (isTaxSegment &&
+                validTokens.Count >= 2 &&
+                !validTokens[0].HasDecimals &&
+                !validTokens[0].HasCurrencyPrefix &&
+                (validTokens[0].Parsed == 18m || validTokens[0].Parsed == 10m) &&
+                validTokens[1].HasDecimals)
+            {
+                var selected = validTokens[1];
+                value = selected.Parsed;
+                invalidReason = null;
+                rawToken = selected.Token;
+
+                if (!selected.HasCurrencyPrefix)
+                {
+                    ambiguousRateWarning = $"Posible confusión entre tasa tributaria y monto de IGV ('{validTokens[0].Token}' vs '{selected.Token}'); requiere revisión.";
+                }
+
+                return true;
+            }
+
+            var firstValid = validTokens[0];
+            value = firstValid.Parsed;
+            invalidReason = null;
+            rawToken = firstValid.Token;
+            return true;
+        }
+
+        // Si había un símbolo monetario seguido de texto no numérico real (ej. "S/ abc", "S/ NaN")
+        var stripped = StripCurrencyAndSeparators(normalized);
+        if (!string.IsNullOrWhiteSpace(stripped))
+        {
+            rawToken = stripped;
+            invalidReason = "texto no numérico";
+        }
+
+        return false;
+    }
+
+    private static string TrimSafeTerminalPunctuation(string token, string normalized, int endIdx)
+    {
+        if (token.Length < 4)
+        {
+            return token;
+        }
+
+        char last = token[^1];
+        if (last != '.' && last != ',')
+        {
+            return token;
+        }
+
+        // Solo recortar un único signo terminal si está al fin de palabra/línea y lo anterior termina en separador + 2 dígitos exactos.
+        if (endIdx < normalized.Length && !char.IsWhiteSpace(normalized[endIdx]) && normalized[endIdx] != ')' && normalized[endIdx] != ';')
+        {
+            return token;
+        }
+
+        var trimmed = token[..^1];
+        if (trimmed.Length >= 4 &&
+            char.IsAsciiDigit(trimmed[^1]) &&
+            char.IsAsciiDigit(trimmed[^2]) &&
+            (trimmed[^3] == '.' || trimmed[^3] == ',') &&
+            char.IsAsciiDigit(trimmed[^4]))
+        {
+            return trimmed;
+        }
+
+        return token;
+    }
+
+    private static string StripCurrencyAndSeparators(string text)
+    {
+        var s = CurrencyPrefixCleanupRegex().Replace(text, " ");
+        s = LabelCurrencyQualifierCleanupRegex().Replace(s, " ");
+        s = s.Trim(' ', ':', ';', '-', '=', '(', ')', '.');
+        return s;
+    }
+
+    private static decimal? TryExtractAdjacentStandaloneAmount(
+        IReadOnlyList<string> lines,
+        int labelIndex,
+        HashSet<int> consumedLines,
+        bool allowZero,
+        out string? invalidReason,
+        out string? rawToken)
+    {
+        invalidReason = null;
+        rawToken = null;
+
+        // 1. Verificar la línea inmediatamente siguiente (si no está consumida ni es otra etiqueta de resumen)
+        if (labelIndex + 1 < lines.Count &&
+            !consumedLines.Contains(labelIndex + 1) &&
+            !IsSummaryOrFooterLine(lines[labelIndex + 1]))
+        {
+            if (TryExtractStrictStandaloneLineAmount(lines[labelIndex + 1], allowZero, out var nextVal, out var nextReason, out var nextToken))
+            {
+                consumedLines.Add(labelIndex + 1);
+                return nextVal;
+            }
+
+            if (nextReason is not null)
+            {
+                invalidReason = nextReason;
+                rawToken = nextToken;
+                return null;
+            }
+        }
+
+        // 2. Verificar la línea inmediatamente anterior únicamente si la línea previa a esa no es otra etiqueta de resumen
+        if (labelIndex - 1 >= 0 &&
+            !consumedLines.Contains(labelIndex - 1) &&
+            !IsSummaryOrFooterLine(lines[labelIndex - 1]) &&
+            (labelIndex - 2 < 0 || !IsSummaryOrFooterLine(lines[labelIndex - 2])))
+        {
+            if (TryExtractStrictStandaloneLineAmount(lines[labelIndex - 1], allowZero, out var prevVal, out var prevReason, out var prevToken))
+            {
+                consumedLines.Add(labelIndex - 1);
+                return prevVal;
+            }
+
+            if (prevReason is not null)
+            {
+                invalidReason = prevReason;
+                rawToken = prevToken;
+                return null;
+            }
+        }
+
+        // 3. Verificar hasta 2 líneas después si la línea intermedia no es otra etiqueta de resumen
+        if (labelIndex + 2 < lines.Count &&
+            !consumedLines.Contains(labelIndex + 2) &&
+            !IsSummaryOrFooterLine(lines[labelIndex + 1]) &&
+            !IsSummaryOrFooterLine(lines[labelIndex + 2]))
+        {
+            if (TryExtractStrictStandaloneLineAmount(lines[labelIndex + 2], allowZero, out var next2Val, out var next2Reason, out var next2Token))
+            {
+                consumedLines.Add(labelIndex + 2);
+                return next2Val;
+            }
+
+            if (next2Reason is not null)
+            {
+                invalidReason = next2Reason;
+                rawToken = next2Token;
+                return null;
+            }
+        }
+
+        return null;
+    }
+
+    private static bool TryExtractStrictStandaloneLineAmount(
+        string line,
+        bool allowZero,
+        out decimal? value,
+        out string? invalidReason,
+        out string? rawToken)
+    {
+        value = null;
+        invalidReason = null;
+        rawToken = null;
+
+        if (string.IsNullOrWhiteSpace(line))
+        {
+            return false;
+        }
+
+        // Proteger contra confusión con fechas, series-número o identificadores no monetarios cercanos a una etiqueta (REC29-REC32).
+        if (DmyDateRegex().IsMatch(line) || IsoDateRegex().IsMatch(line) || HeaderSeriesNumberCheckRegex().IsMatch(line))
+        {
+            return false;
+        }
+
+        var trimmed = NormalizeNoisyAmountSegment(line.Trim());
+        var match = StandaloneStrictCandidateLineRegex().Match(trimmed);
+        if (!match.Success)
+        {
+            return false;
+        }
+
+        var token = TrimSafeTerminalPunctuation(match.Groups[1].Value, trimmed, match.Groups[1].Index + match.Groups[1].Length);
+
+        // Un entero puro de >= 8 dígitos sin separador decimal ni moneda explícita corresponde habitualmente a RUC/DNI/correlativo, no a un importe.
+        bool hasExplicitDecimal = token.Contains('.') || token.Contains(',');
+        bool hasExplicitCurrency = CurrencyPrefixCleanupRegex().IsMatch(trimmed);
+        if (!hasExplicitDecimal && !hasExplicitCurrency && token.Length >= 8)
+        {
+            return false;
+        }
+
+        if (TryParseStrictMonetaryAmount(token, allowZero, out var parsed, out var reason))
+        {
+            value = parsed;
+            rawToken = token;
+            return true;
+        }
+
+        rawToken = token;
+        invalidReason = reason;
+        return false;
     }
 
     private static string CleanCompanyName(string raw)
@@ -1477,64 +2459,6 @@ public partial class ReceiptParserService : IReceiptParser
         var segment = nextLabelMatch.Success ? tail[..nextLabelMatch.Index] : tail;
 
         return ExtractFirstAmountInSegment(segment, allowNoisyOcrDigits: true, allowImplicitDotlessCents: allowImplicitDotlessCents);
-    }
-
-    private static decimal? ExtractTaxAmountAfterKeyword(string line, int startIndex, bool allowImplicitDotlessCents = false)
-    {
-        if (startIndex < 0 || startIndex >= line.Length)
-        {
-            return null;
-        }
-
-        var tail = line[startIndex..];
-        var nextLabelMatch = NextSummaryKeywordRegex().Match(tail);
-        var segment = nextLabelMatch.Success ? tail[..nextLabelMatch.Index] : tail;
-        var withoutPercent = PercentTokenRegex().Replace(segment, " ");
-        return ExtractFirstAmountInSegment(withoutPercent, allowNoisyOcrDigits: true, allowImplicitDotlessCents: allowImplicitDotlessCents);
-    }
-
-    private static decimal? TryExtractAdjacentStandaloneAmount(
-        IReadOnlyList<string> lines,
-        int labelIndex,
-        HashSet<int> consumedLines,
-        bool allowImplicitDotlessCents = false)
-    {
-        // 1. Verificar la línea inmediatamente siguiente (si no está consumida)
-        if (labelIndex + 1 < lines.Count && !consumedLines.Contains(labelIndex + 1))
-        {
-            var nextVal = ExtractSingleAmountInLine(lines[labelIndex + 1], allowNoisyOcrDigits: true, allowImplicitDotlessCents: allowImplicitDotlessCents);
-            if (nextVal is > 0)
-            {
-                consumedLines.Add(labelIndex + 1);
-                return nextVal;
-            }
-        }
-
-        // 2. Verificar la línea inmediatamente anterior (común en tickets térmicos con leve inclinación donde el monto derecho queda 2-5px más arriba que su etiqueta izquierda)
-        if (labelIndex - 1 >= 0 && !consumedLines.Contains(labelIndex - 1))
-        {
-            var prevVal = ExtractSingleAmountInLine(lines[labelIndex - 1], allowNoisyOcrDigits: true, allowImplicitDotlessCents: allowImplicitDotlessCents);
-            if (prevVal is > 0)
-            {
-                consumedLines.Add(labelIndex - 1);
-                return prevVal;
-            }
-        }
-
-        // 3. Verificar hasta 2 líneas después si la línea intermedia no es otra etiqueta de resumen
-        if (labelIndex + 2 < lines.Count &&
-            !consumedLines.Contains(labelIndex + 2) &&
-            !IsSummaryOrFooterLine(lines[labelIndex + 1]))
-        {
-            var next2Val = ExtractSingleAmountInLine(lines[labelIndex + 2], allowNoisyOcrDigits: true, allowImplicitDotlessCents: allowImplicitDotlessCents);
-            if (next2Val is > 0)
-            {
-                consumedLines.Add(labelIndex + 2);
-                return next2Val;
-            }
-        }
-
-        return null;
     }
 
     private static decimal? ExtractFirstAmountInSegment(
@@ -1637,8 +2561,20 @@ public partial class ReceiptParserService : IReceiptParser
             return string.Empty;
         }
 
-        // Normalizar símbolos de moneda mal leídos por OCR ("SI.", "S1.", "5/.") a "S/."
+        // Normalizar símbolos de moneda mal leídos por OCR ("SI.", "S1.", "5/.") a "S/. "
         var s = NoisySolesSymbolRegex().Replace(text, "S/. ");
+
+        // REG-OCR-01: Separar símbolos o códigos monetarios legítimos pegados al dígito ("S/.18.00", "S/18.00", "PEN18.00", "USD18.00", "US$18.00")
+        // evitando que el punto de "S/." se confunda con separador decimal (".18").
+        s = GluedCurrencySymbolPrefixRegex().Replace(s, "$1 ");
+        s = GluedCurrencyCodePrefixRegex().Replace(s, "$1 ");
+
+        // REG-OCR-03: Normalización estrictamente contextual de O/o -> 0 únicamente en estructuras decimales inequívocas con dígitos reales
+        // (ej. "18.0O" -> "18.00", "18.OO" -> "18.00", "1O.00" -> "10.00"), sin alterar texto ambiguo ("O.OO", "OOO", "18O").
+        s = ContextualDecimalTailLetterZeroRegex().Replace(s, m =>
+            m.Groups[1].Value + m.Groups[2].Value.Replace('O', '0').Replace('o', '0'));
+        s = ContextualIntPartLetterZeroRegex().Replace(s, m =>
+            m.Groups[1].Value.Replace('O', '0').Replace('o', '0') + m.Groups[2].Value);
 
         // Reemplazar "1.xx" mal leído con I/l/|/! al inicio (ej. "I37", "I 37", "I3?" -> "1.37")
         s = NoisyLeadingOneCentsRegex().Replace(s, m =>
@@ -1648,7 +2584,7 @@ public partial class ReceiptParserService : IReceiptParser
             return $"1.{d1}{d2}";
         });
 
-        // Reemplazar "0.00" mal leído como "U 00", "O 00", ") 00"
+        // Reemplazar "0.00" mal leído como "U 00", "O 00" (sin incluir ')' para no corromper "(PEN) 00.00")
         s = NoisyZeroAmountRegex().Replace(s, "0.00");
 
         // Reemplazar apóstrofes/comas seguidos de O/0 (ej. "200' O", "200, o" -> "200.00")
@@ -1780,42 +2716,256 @@ public partial class ReceiptParserService : IReceiptParser
         return total + current;
     }
 
-    private static bool TryParseDecimal(string raw, out decimal result)
+    private static bool IsValidAuthorizedAmount(decimal value, bool allowZero)
     {
-        result = 0m;
-        if (string.IsNullOrWhiteSpace(raw))
+        if (allowZero ? value < 0m : value <= 0m)
         {
             return false;
         }
 
-        var cleaned = raw.Trim()
-            .Replace(" ", string.Empty)
-            .Replace('O', '0')
-            .Replace('o', '0');
-
-        var lastComma = cleaned.LastIndexOf(',');
-        var lastDot = cleaned.LastIndexOf('.');
-
-        if (lastComma >= 0 && lastDot >= 0)
+        if (value > MaxAuthorizedAmount)
         {
-            if (lastComma > lastDot)
+            return false;
+        }
+
+        return decimal.Round(value, 2, MidpointRounding.AwayFromZero) == value;
+    }
+
+    private static bool TryParseStrictMonetaryAmount(
+        string? raw,
+        bool allowZero,
+        out decimal result,
+        out string? failureReason)
+    {
+        result = 0m;
+        failureReason = null;
+
+        if (string.IsNullOrWhiteSpace(raw))
+        {
+            failureReason = "vacío";
+            return false;
+        }
+
+        var cleaned = raw.Trim();
+        if (cleaned.StartsWith('-'))
+        {
+            failureReason = "importe negativo";
+            return false;
+        }
+
+        if (cleaned.StartsWith('+'))
+        {
+            failureReason = "signo positivo no permitido";
+            return false;
+        }
+
+        foreach (var ch in cleaned)
+        {
+            if (!char.IsAsciiDigit(ch) && ch != '.' && ch != ',')
             {
-                cleaned = cleaned.Replace(".", string.Empty).Replace(',', '.');
+                failureReason = "caracteres no numéricos";
+                return false;
+            }
+        }
+
+        int dotCount = cleaned.Count(c => c == '.');
+        int commaCount = cleaned.Count(c => c == ',');
+        string normalized;
+
+        if (dotCount == 0 && commaCount == 0)
+        {
+            normalized = cleaned;
+        }
+        else if (dotCount > 0 && commaCount > 0)
+        {
+            int lastDot = cleaned.LastIndexOf('.');
+            int lastComma = cleaned.LastIndexOf(',');
+
+            if (lastDot > lastComma)
+            {
+                if (dotCount != 1)
+                {
+                    failureReason = "agrupación de miles inválida";
+                    return false;
+                }
+
+                var intPart = cleaned[..lastDot];
+                var decPart = cleaned[(lastDot + 1)..];
+                if (!CommaThousandsRegex().IsMatch(intPart) || !OneOrTwoDigitsRegex().IsMatch(decPart))
+                {
+                    failureReason = decPart.Length > 2 ? "más de dos decimales" : "agrupación de miles inválida";
+                    return false;
+                }
+
+                normalized = intPart.Replace(",", string.Empty) + "." + decPart;
             }
             else
             {
-                cleaned = cleaned.Replace(",", string.Empty);
+                if (commaCount != 1)
+                {
+                    failureReason = "agrupación de miles inválida";
+                    return false;
+                }
+
+                var intPart = cleaned[..lastComma];
+                var decPart = cleaned[(lastComma + 1)..];
+                if (!DotThousandsRegex().IsMatch(intPart) || !OneOrTwoDigitsRegex().IsMatch(decPart))
+                {
+                    failureReason = decPart.Length > 2 ? "más de dos decimales" : "agrupación de miles inválida";
+                    return false;
+                }
+
+                normalized = intPart.Replace(".", string.Empty) + "." + decPart;
             }
         }
-        else if (lastComma >= 0)
+        else if (dotCount > 0)
         {
-            var decimalsAfterComma = cleaned.Length - lastComma - 1;
-            cleaned = decimalsAfterComma == 3 && cleaned.Length > 4
-                ? cleaned.Replace(",", string.Empty)
-                : cleaned.Replace(',', '.');
+            if (dotCount == 1)
+            {
+                int pos = cleaned.IndexOf('.');
+                var intPart = cleaned[..pos];
+                var decPart = cleaned[(pos + 1)..];
+                if (intPart.Length == 0 || decPart.Length == 0)
+                {
+                    failureReason = "formato decimal incompleto";
+                    return false;
+                }
+
+                if (decPart.Length is 1 or 2)
+                {
+                    normalized = intPart + "." + decPart;
+                }
+                else if (decPart.Length == 3 && intPart.Length <= 3)
+                {
+                    failureReason = "formato ambiguo (separador único con tres dígitos)";
+                    return false;
+                }
+                else
+                {
+                    failureReason = "más de dos decimales";
+                    return false;
+                }
+            }
+            else
+            {
+                if (!DotThousandsRegex().IsMatch(cleaned))
+                {
+                    failureReason = "agrupación de miles inválida";
+                    return false;
+                }
+
+                normalized = cleaned.Replace(".", string.Empty);
+            }
+        }
+        else
+        {
+            if (commaCount == 1)
+            {
+                int pos = cleaned.IndexOf(',');
+                var intPart = cleaned[..pos];
+                var decPart = cleaned[(pos + 1)..];
+                if (intPart.Length == 0 || decPart.Length == 0)
+                {
+                    failureReason = "formato decimal incompleto";
+                    return false;
+                }
+
+                if (decPart.Length is 1 or 2)
+                {
+                    normalized = intPart + "." + decPart;
+                }
+                else if (decPart.Length == 3 && intPart.Length <= 3)
+                {
+                    failureReason = "formato ambiguo (separador único con tres dígitos)";
+                    return false;
+                }
+                else
+                {
+                    failureReason = "más de dos decimales";
+                    return false;
+                }
+            }
+            else
+            {
+                if (!CommaThousandsRegex().IsMatch(cleaned))
+                {
+                    failureReason = "agrupación de miles inválida";
+                    return false;
+                }
+
+                normalized = cleaned.Replace(",", string.Empty);
+            }
         }
 
-        return decimal.TryParse(cleaned, NumberStyles.Number, CultureInfo.InvariantCulture, out result);
+        if (!decimal.TryParse(normalized, NumberStyles.AllowDecimalPoint, CultureInfo.InvariantCulture, out var parsed))
+        {
+            failureReason = "excede el límite máximo autorizado de 999,999,999.99";
+            return false;
+        }
+
+        if (parsed < 0m)
+        {
+            failureReason = "importe negativo";
+            return false;
+        }
+
+        if (!allowZero && parsed == 0m)
+        {
+            failureReason = "importe igual a cero";
+            return false;
+        }
+
+        if (parsed > MaxAuthorizedAmount)
+        {
+            failureReason = "excede el límite máximo autorizado de 999,999,999.99";
+            return false;
+        }
+
+        if (decimal.Round(parsed, 2, MidpointRounding.AwayFromZero) != parsed)
+        {
+            failureReason = "más de dos decimales";
+            return false;
+        }
+
+        result = parsed;
+        return true;
+    }
+
+    private static bool TryParseDecimal(string raw, out decimal result)
+    {
+        return TryParseStrictMonetaryAmount(raw, allowZero: true, out result, out _);
+    }
+
+    private static bool IsQrOrUrlPayloadLine(string line)
+    {
+        if (string.IsNullOrWhiteSpace(line))
+        {
+            return false;
+        }
+
+        var trimmed = line.Trim();
+        if (trimmed.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
+            trimmed.StartsWith("www.", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        // Cadena pipe-delimited candidata a QR (al menos 3 separadores '|')
+        int pipeCount = 0;
+        foreach (var ch in trimmed)
+        {
+            if (ch == '|')
+            {
+                pipeCount++;
+                if (pipeCount >= 3)
+                {
+                    return true;
+                }
+            }
+        }
+
+        return false;
     }
 
     private static void TryApplySunatQrPipeSummary(
@@ -1823,68 +2973,362 @@ public partial class ReceiptParserService : IReceiptParser
         ICountryReceiptProfile profile,
         ReceiptData receipt)
     {
-        var match = SunatQrPipeSummaryRegex().Match(fullText);
-        if (!match.Success)
+        if (string.IsNullOrWhiteSpace(fullText))
         {
             return;
         }
 
-        var rucCandidate = match.Groups[1].Value;
-        var docTypeCode = match.Groups[2].Value;
-        var seriesCandidate = match.Groups[3].Value.ToUpperInvariant();
-        var correlativeCandidate = match.Groups[4].Value;
-        var igvCandidateRaw = match.Groups[5].Value;
-        var totalCandidateRaw = match.Groups[6].Value;
-        var dateCandidateRaw = match.Groups[7].Success ? match.Groups[7].Value : null;
+        // Política QR SUNAT (R.S. N.° 097-2012/SUNAT, R.S. N.° 117-2017/SUNAT, R.S. N.° 340-2017/SUNAT y R.S. N.° 309-2018/SUNAT):
+        // Formato oficial pipe-delimited:
+        // RUC(0)|TIPO_DOC(1)|SERIE(2)|NUMERO(3)|MTO_TOTAL_IGV(4)|MTO_TOTAL_COMPROBANTE(5)|FECHA_EMISION(6)|TIPO_DOC_ADQ(7)|NUM_DOC_ADQ(8)|VALOR_RESUMEN(9)
+        // Restricciones estrictas:
+        // - No interpreta URLs ni QR de formato desconocido.
+        // - No fabrica Subtotal (el formato QR SUNAT no contiene campo de subtotal).
+        // - No inventa moneda (el formato QR SUNAT estándar no incluye campo de moneda).
+        // - No combina importes si la identidad documental (RUC o Serie-Correlativo) difiere del texto OCR.
+        // - No sobrescribe silenciosamente contradicciones entre OCR y QR ni limpia advertencias previas.
+        var rawLines = fullText
+            .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 
-        if (profile.ValidateTaxId(rucCandidate, out var normalizedRuc))
+        foreach (var rawLine in rawLines)
         {
-            receipt.EmitterTaxId = normalizedRuc;
-            receipt.FieldConfidences[ReceiptFieldNames.EmitterTaxId] = 0.99;
-            receipt.ValidationWarnings.RemoveAll(w => w.Contains(profile.TaxIdLabel, StringComparison.OrdinalIgnoreCase));
-        }
+            var trimmed = rawLine.Trim();
+            if (trimmed.Length == 0 ||
+                trimmed.StartsWith("http://", StringComparison.OrdinalIgnoreCase) ||
+                trimmed.StartsWith("https://", StringComparison.OrdinalIgnoreCase) ||
+                trimmed.StartsWith("www.", StringComparison.OrdinalIgnoreCase))
+            {
+                continue;
+            }
 
-        var mappedType = docTypeCode switch
-        {
-            "01" => ReceiptDocumentType.Factura,
-            "03" => ReceiptDocumentType.Boleta,
-            "07" => ReceiptDocumentType.NotaDeCredito,
-            _ => receipt.DocumentType
-        };
+            if (!trimmed.Contains('|'))
+            {
+                continue;
+            }
 
-        if (mappedType != ReceiptDocumentType.Unknown)
-        {
-            receipt.DocumentType = mappedType;
-            receipt.FieldConfidences[ReceiptFieldNames.DocumentType] = 0.99;
-        }
+            // Extraer el segmento pipe-delimited si viniera precedido por texto (ej. "QR: 20100070970|...")
+            var candidateLine = trimmed;
+            var qrPrefixMatch = QrLabelPrefixRegex().Match(candidateLine);
+            if (qrPrefixMatch.Success)
+            {
+                candidateLine = candidateLine[(qrPrefixMatch.Index + qrPrefixMatch.Length)..].Trim();
+            }
 
-        receipt.Series = seriesCandidate;
-        receipt.CorrelativeNumber = correlativeCandidate;
-        receipt.SeriesAndNumber = $"{seriesCandidate}-{correlativeCandidate}";
-        receipt.FieldConfidences[ReceiptFieldNames.SeriesAndNumber] = 0.99;
+            var fields = candidateLine.Split('|');
+            if (fields.Length < 4)
+            {
+                continue;
+            }
 
-        if (TryParseDecimal(igvCandidateRaw, out var qrIgv) &&
-            TryParseDecimal(totalCandidateRaw, out var qrTotal) &&
-            qrTotal > 0 && qrIgv >= 0 && qrTotal >= qrIgv)
-        {
-            receipt.TaxAmount = qrIgv;
-            receipt.Total = qrTotal;
-            receipt.Subtotal = Math.Round(qrTotal - qrIgv, 2);
-            receipt.FieldConfidences[ReceiptFieldNames.Subtotal] = 0.99;
-            receipt.FieldConfidences[ReceiptFieldNames.TaxAmount] = 0.99;
-            receipt.FieldConfidences[ReceiptFieldNames.Total] = 0.99;
-            receipt.ValidationWarnings.Clear();
-        }
+            var rucRaw = fields[0].Trim();
+            var docTypeCode = fields[1].Trim();
+            bool looksLikeSunatCandidate =
+                ElevenDigitsRegex().IsMatch(rucRaw) &&
+                TwoDigitsRegex().IsMatch(docTypeCode);
 
-        if (!string.IsNullOrWhiteSpace(dateCandidateRaw))
-        {
-            var qrDate = TryParseDateFromText(dateCandidateRaw, out _);
+            if (!looksLikeSunatCandidate)
+            {
+                // Formato pipe no identificado como SUNAT: ignorar sin usarlo como evidencia tributaria.
+                continue;
+            }
+
+            // Validar estructura mínima oficial SUNAT: requiere al menos 7 segmentos (campos 0..6: RUC..FECHA)
+            if (fields.Length < 7)
+            {
+                AddWarningOnce(receipt, "Se detectó un código QR SUNAT incompleto; sus campos no fueron utilizados como evidencia tributaria.");
+                return;
+            }
+
+            // 1. Validar RUC (Módulo 11)
+            if (!profile.ValidateTaxId(rucRaw, out var qrRuc))
+            {
+                AddWarningOnce(receipt, "El RUC del código QR SUNAT es inválido; el QR fue descartado.");
+                return;
+            }
+
+            // 2. Validar código de tipo documental (SUNAT Catálogo N.° 01)
+            if (docTypeCode is not ("01" or "02" or "03" or "07" or "08"))
+            {
+                AddWarningOnce(receipt, $"El tipo de comprobante '{docTypeCode}' en el código QR SUNAT no está soportado; el QR fue descartado.");
+                return;
+            }
+
+            var qrDocType = docTypeCode switch
+            {
+                "01" => ReceiptDocumentType.Factura,
+                "02" => ReceiptDocumentType.ReciboPorHonorarios,
+                "03" => ReceiptDocumentType.Boleta,
+                "07" => ReceiptDocumentType.NotaDeCredito,
+                _ => ReceiptDocumentType.Unknown
+            };
+
+            // 3. Validar Serie y Correlativo
+            var qrSeries = fields[2].Trim().ToUpperInvariant();
+            var qrCorrelative = fields[3].Trim();
+            if (!SunatQrSeriesRegex().IsMatch(qrSeries) || !SunatQrCorrelativeRegex().IsMatch(qrCorrelative))
+            {
+                AddWarningOnce(receipt, "La serie o correlativo del código QR SUNAT tiene formato inválido; el QR fue descartado.");
+                return;
+            }
+
+            // 4. Validar Fecha (si está presente en campo 6)
+            DateTime? qrDate = null;
+            var dateRaw = fields[6].Trim();
+            if (!string.IsNullOrWhiteSpace(dateRaw) && dateRaw != "-")
+            {
+                qrDate = TryParseDateFromText(dateRaw, out _);
+                if (!qrDate.HasValue)
+                {
+                    AddWarningOnce(receipt, $"La fecha '{dateRaw}' del código QR SUNAT es inválida; el QR fue descartado.");
+                    return;
+                }
+            }
+
+            // 5. Validar Importe Total (campo 5, obligatorio y estricto)
+            var totalRaw = fields[5].Trim();
+            if (!TryParseStrictMonetaryAmount(totalRaw, allowZero: false, out var qrTotal, out var totalError))
+            {
+                receipt.FieldConfidences[ReceiptFieldNames.Total] = Math.Min(receipt.GetFieldConfidence(ReceiptFieldNames.Total), 0.50);
+                AddWarningOnce(receipt, $"El importe Total en el código QR SUNAT fue rechazado ('{totalRaw}': {totalError}).");
+                return;
+            }
+
+            // 6. Validar Importe IGV (campo 4, opcional: puede venir vacío o '-' si ausente; si presente, debe ser estrictamente válido)
+            decimal? qrIgv = null;
+            var igvRaw = fields[4].Trim();
+            if (!string.IsNullOrWhiteSpace(igvRaw) && igvRaw != "-")
+            {
+                if (!TryParseStrictMonetaryAmount(igvRaw, allowZero: true, out var parsedIgv, out var igvError))
+                {
+                    receipt.FieldConfidences[ReceiptFieldNames.TaxAmount] = Math.Min(receipt.GetFieldConfidence(ReceiptFieldNames.TaxAmount), 0.50);
+                    AddWarningOnce(receipt, $"El importe de {profile.TaxLabel} en el código QR SUNAT fue rechazado ('{igvRaw}': {igvError}).");
+                    return;
+                }
+
+                qrIgv = parsedIgv;
+            }
+
+            // 7. Verificar etiqueta explícita opcional de moneda solo si algún campo adicional etiquetado la declara (ej. "MONEDA=USD")
+            // Nunca inferir moneda desde una posición no estandarizada.
+            string? qrExplicitCurrency = null;
+            for (var extraIdx = 7; extraIdx < fields.Length; extraIdx++)
+            {
+                var extraMatch = ExplicitQrCurrencyTagRegex().Match(fields[extraIdx].Trim());
+                if (extraMatch.Success)
+                {
+                    qrExplicitCurrency = extraMatch.Groups[1].Value.Trim().ToUpperInvariant();
+                    break;
+                }
+            }
+
+            // 8. Verificación de concordancia de identidad documental entre texto OCR y QR
+            string? existingValidRuc = null;
+            bool ocrHasValidRuc = !string.IsNullOrWhiteSpace(receipt.EmitterTaxId) &&
+                                  profile.ValidateTaxId(receipt.EmitterTaxId, out existingValidRuc);
+            bool ocrHasSeries = !string.IsNullOrWhiteSpace(receipt.Series);
+            bool ocrHasCorrelative = !string.IsNullOrWhiteSpace(receipt.CorrelativeNumber);
+
+            bool rucConflict = ocrHasValidRuc &&
+                               !string.Equals(existingValidRuc, qrRuc, StringComparison.Ordinal);
+
+            bool seriesConflict = ocrHasSeries &&
+                                  !string.Equals(receipt.Series, qrSeries, StringComparison.OrdinalIgnoreCase);
+
+            bool correlativeConflict = ocrHasCorrelative &&
+                                       !string.Equals(
+                                           NormalizeCorrelativeForComparison(receipt.CorrelativeNumber!),
+                                           NormalizeCorrelativeForComparison(qrCorrelative),
+                                           StringComparison.Ordinal);
+
+            if (rucConflict || seriesConflict || correlativeConflict)
+            {
+                receipt.FieldConfidences[ReceiptFieldNames.EmitterTaxId] = Math.Min(receipt.GetFieldConfidence(ReceiptFieldNames.EmitterTaxId), 0.50);
+                receipt.FieldConfidences[ReceiptFieldNames.SeriesAndNumber] = Math.Min(receipt.GetFieldConfidence(ReceiptFieldNames.SeriesAndNumber), 0.50);
+                if (receipt.Total.HasValue)
+                {
+                    receipt.FieldConfidences[ReceiptFieldNames.Total] = Math.Min(receipt.GetFieldConfidence(ReceiptFieldNames.Total), 0.55);
+                }
+
+                if (receipt.TaxAmount.HasValue)
+                {
+                    receipt.FieldConfidences[ReceiptFieldNames.TaxAmount] = Math.Min(receipt.GetFieldConfidence(ReceiptFieldNames.TaxAmount), 0.55);
+                }
+
+                var detallesIdentidad = new List<string>();
+                if (rucConflict) detallesIdentidad.Add($"RUC OCR ({existingValidRuc}) vs QR ({qrRuc})");
+                if (seriesConflict) detallesIdentidad.Add($"Serie OCR ({receipt.Series}) vs QR ({qrSeries})");
+                if (correlativeConflict) detallesIdentidad.Add($"Número OCR ({receipt.CorrelativeNumber}) vs QR ({qrCorrelative})");
+
+                AddWarningOnce(receipt, $"Conflicto de identidad documental entre texto OCR y código QR SUNAT ({string.Join("; ", detallesIdentidad)}); no se combinaron sus importes.");
+                return;
+            }
+
+            // Verificar identidad insuficiente (QR-R14): si el OCR no aportó ni RUC válido ni Serie-Correlativo
+            // y existen discrepancias de importes/fecha/tipo respecto al QR, no fusionar fuentes cuya correspondencia no está confirmada.
+            bool ocrHasAnyIdentity = ocrHasValidRuc || (ocrHasSeries && ocrHasCorrelative);
+            bool preTotalMismatch = receipt.Total.HasValue && receipt.Total.Value != qrTotal;
+            bool preIgvMismatch = receipt.TaxAmount.HasValue && qrIgv.HasValue && receipt.TaxAmount.Value != qrIgv.Value;
+            bool preDateMismatch = receipt.IssueDate.HasValue && qrDate.HasValue && receipt.IssueDate.Value.Date != qrDate.Value.Date;
+            bool preDocMismatch = receipt.DocumentType != ReceiptDocumentType.Unknown && qrDocType != ReceiptDocumentType.Unknown && receipt.DocumentType != qrDocType;
+
+            if (!ocrHasAnyIdentity && (preTotalMismatch || preIgvMismatch || preDateMismatch || preDocMismatch))
+            {
+                if (receipt.Total.HasValue) receipt.FieldConfidences[ReceiptFieldNames.Total] = Math.Min(receipt.GetFieldConfidence(ReceiptFieldNames.Total), 0.50);
+                if (receipt.TaxAmount.HasValue) receipt.FieldConfidences[ReceiptFieldNames.TaxAmount] = Math.Min(receipt.GetFieldConfidence(ReceiptFieldNames.TaxAmount), 0.50);
+                if (receipt.IssueDate.HasValue) receipt.FieldConfidences[ReceiptFieldNames.IssueDate] = Math.Min(receipt.GetFieldConfidence(ReceiptFieldNames.IssueDate), 0.50);
+                if (receipt.DocumentType != ReceiptDocumentType.Unknown) receipt.FieldConfidences[ReceiptFieldNames.DocumentType] = Math.Min(receipt.GetFieldConfidence(ReceiptFieldNames.DocumentType), 0.50);
+
+                AddWarningOnce(receipt, "Identidad insuficiente para confirmar correspondencia entre texto OCR y código QR SUNAT; no se combinaron sus importes; requiere revisión.");
+                return;
+            }
+
+            // 9. Fusión determinista de identidad y fecha (completar solo si ausente; advertir si contradice)
+            if (string.IsNullOrWhiteSpace(receipt.EmitterTaxId) || !profile.ValidateTaxId(receipt.EmitterTaxId, out _))
+            {
+                receipt.EmitterTaxId = qrRuc;
+                receipt.FieldConfidences[ReceiptFieldNames.EmitterTaxId] = 0.95;
+                receipt.ValidationWarnings.RemoveAll(w => w.Contains("dígito verificador", StringComparison.OrdinalIgnoreCase));
+            }
+            else
+            {
+                receipt.FieldConfidences[ReceiptFieldNames.EmitterTaxId] = Math.Max(receipt.GetFieldConfidence(ReceiptFieldNames.EmitterTaxId), 0.96);
+            }
+
+            if (string.IsNullOrWhiteSpace(receipt.SeriesAndNumber))
+            {
+                receipt.Series = qrSeries;
+                receipt.CorrelativeNumber = qrCorrelative;
+                receipt.SeriesAndNumber = $"{qrSeries}-{qrCorrelative}";
+                receipt.FieldConfidences[ReceiptFieldNames.SeriesAndNumber] = 0.95;
+            }
+            else
+            {
+                receipt.FieldConfidences[ReceiptFieldNames.SeriesAndNumber] = Math.Max(receipt.GetFieldConfidence(ReceiptFieldNames.SeriesAndNumber), 0.96);
+            }
+
             if (qrDate.HasValue)
             {
-                receipt.IssueDate = qrDate.Value;
-                receipt.FieldConfidences[ReceiptFieldNames.IssueDate] = 0.99;
+                if (!receipt.IssueDate.HasValue)
+                {
+                    receipt.IssueDate = qrDate.Value;
+                    receipt.FieldConfidences[ReceiptFieldNames.IssueDate] = 0.94;
+                }
+                else if (receipt.IssueDate.Value.Date != qrDate.Value.Date)
+                {
+                    receipt.FieldConfidences[ReceiptFieldNames.IssueDate] = Math.Min(receipt.GetFieldConfidence(ReceiptFieldNames.IssueDate), 0.50);
+                    AddWarningOnce(receipt, $"Contradicción en fecha de emisión: texto OCR ({receipt.IssueDate.Value:yyyy-MM-dd}) vs código QR ({qrDate.Value:yyyy-MM-dd}); requiere revisión.");
+                }
             }
+
+            // 10. Fusión de tipo documental (sin ocultar contradicciones)
+            if (qrDocType != ReceiptDocumentType.Unknown)
+            {
+                if (receipt.DocumentType == ReceiptDocumentType.Unknown)
+                {
+                    receipt.DocumentType = qrDocType;
+                    receipt.FieldConfidences[ReceiptFieldNames.DocumentType] = 0.94;
+                }
+                else if (receipt.DocumentType == qrDocType)
+                {
+                    receipt.FieldConfidences[ReceiptFieldNames.DocumentType] = Math.Max(receipt.GetFieldConfidence(ReceiptFieldNames.DocumentType), 0.96);
+                }
+                else
+                {
+                    receipt.FieldConfidences[ReceiptFieldNames.DocumentType] = 0.45;
+                    AddWarningOnce(receipt, $"Contradicción de tipo documental: texto OCR ({receipt.DocumentType}) vs código QR ({qrDocType}); requiere revisión.");
+                }
+            }
+
+            // 11. Fusión de moneda explícita (solo si el QR incluyó etiqueta explícita de moneda)
+            if (!string.IsNullOrWhiteSpace(qrExplicitCurrency))
+            {
+                if (string.IsNullOrWhiteSpace(receipt.Currency))
+                {
+                    receipt.Currency = qrExplicitCurrency;
+                    receipt.CurrencySymbol = qrExplicitCurrency == "USD" ? "US$" : (qrExplicitCurrency == "PEN" ? "S/" : qrExplicitCurrency);
+                    receipt.FieldConfidences[ReceiptFieldNames.Currency] = 0.92;
+                }
+                else if (!string.Equals(receipt.Currency, qrExplicitCurrency, StringComparison.OrdinalIgnoreCase))
+                {
+                    receipt.FieldConfidences[ReceiptFieldNames.Currency] = 0.45;
+                    AddWarningOnce(receipt, $"Contradicción de moneda: texto OCR ({receipt.Currency}) vs código QR ({qrExplicitCurrency}); requiere revisión.");
+                }
+            }
+
+            // 12. Fusión de Total e IGV — NUNCA fabricar Subtotal ni mezclar IGV de un QR cuyo Total contradice al OCR (REG-OCR-07).
+            bool totalConflict = false;
+            bool amountConflict = false;
+            if (!receipt.Total.HasValue)
+            {
+                receipt.Total = qrTotal;
+                receipt.FieldConfidences[ReceiptFieldNames.Total] = 0.95;
+            }
+            else if (receipt.Total.Value == qrTotal)
+            {
+                receipt.FieldConfidences[ReceiptFieldNames.Total] = Math.Max(receipt.GetFieldConfidence(ReceiptFieldNames.Total), 0.96);
+            }
+            else
+            {
+                totalConflict = true;
+                amountConflict = true;
+                receipt.FieldConfidences[ReceiptFieldNames.Total] = 0.45;
+                AddWarningOnce(receipt, $"Contradicción en Importe Total: texto OCR ({receipt.Total.Value:0.00}) vs código QR ({qrTotal:0.00}); requiere revisión.");
+            }
+
+            if (qrIgv.HasValue)
+            {
+                if (qrIgv.Value > 0m && qrIgv.Value >= qrTotal)
+                {
+                    amountConflict = true;
+                    receipt.FieldConfidences[ReceiptFieldNames.TaxAmount] = 0.45;
+                    AddWarningOnce(receipt, $"El {profile.TaxLabel} del código QR ({qrIgv.Value:0.00}) es igual o superior al Total del QR ({qrTotal:0.00}).");
+                }
+                else if (totalConflict)
+                {
+                    // REG-OCR-07: Ante contradicción en Total entre OCR y QR, JAMÁS adoptar silenciosamente el IGV del QR
+                    // ni elevar confianza de un IGV OCR existente; los importes de fuentes contradictorias no se mezclan.
+                    amountConflict = true;
+                    if (!receipt.TaxAmount.HasValue)
+                    {
+                        AddWarningOnce(receipt, $"Contradicción en Importe Total impidió adoptar el {profile.TaxLabel} del código QR ({qrIgv.Value:0.00}); requiere revisión.");
+                    }
+                    else if (receipt.TaxAmount.Value != qrIgv.Value)
+                    {
+                        receipt.FieldConfidences[ReceiptFieldNames.TaxAmount] = 0.45;
+                        AddWarningOnce(receipt, $"Contradicción en {profile.TaxLabel}: texto OCR ({receipt.TaxAmount.Value:0.00}) vs código QR ({qrIgv.Value:0.00}); requiere revisión.");
+                    }
+                    else
+                    {
+                        receipt.FieldConfidences[ReceiptFieldNames.TaxAmount] = Math.Min(receipt.GetFieldConfidence(ReceiptFieldNames.TaxAmount), 0.50);
+                    }
+                }
+                else if (!receipt.TaxAmount.HasValue)
+                {
+                    receipt.TaxAmount = qrIgv.Value;
+                    receipt.FieldConfidences[ReceiptFieldNames.TaxAmount] = 0.95;
+                }
+                else if (receipt.TaxAmount.Value == qrIgv.Value)
+                {
+                    receipt.FieldConfidences[ReceiptFieldNames.TaxAmount] = Math.Max(receipt.GetFieldConfidence(ReceiptFieldNames.TaxAmount), 0.96);
+                }
+                else
+                {
+                    amountConflict = true;
+                    receipt.FieldConfidences[ReceiptFieldNames.TaxAmount] = 0.45;
+                    AddWarningOnce(receipt, $"Contradicción en {profile.TaxLabel}: texto OCR ({receipt.TaxAmount.Value:0.00}) vs código QR ({qrIgv.Value:0.00}); requiere revisión.");
+                }
+            }
+
+            // 13. Revalidar coherencia financiera sin mutar ningún importe ni limpiar advertencias
+            ValidateFinancialCoherenceWithoutMutation(fullText, profile, receipt, amountConflict);
+            return;
         }
+    }
+
+    private static string NormalizeCorrelativeForComparison(string correlative)
+    {
+        var trimmed = correlative.Trim().TrimStart('0');
+        return trimmed.Length == 0 ? "0" : trimmed;
     }
 
     /// <summary>
@@ -2292,6 +3736,8 @@ public partial class ReceiptParserService : IReceiptParser
         line.StartsWith("R.U.C", StringComparison.OrdinalIgnoreCase) ||
         FacturaRegexCheck(line) ||
         BoletaRegexCheck(line) ||
+        line.Contains("RECIBO POR HONORARIOS", StringComparison.OrdinalIgnoreCase) ||
+        line.Contains("RECIBO DE HONORARIOS", StringComparison.OrdinalIgnoreCase) ||
         line.Contains("NOTA DE CR", StringComparison.OrdinalIgnoreCase) ||
         HeaderSeriesNumberCheckRegex().IsMatch(line);
 
@@ -2386,8 +3832,32 @@ public partial class ReceiptParserService : IReceiptParser
     [GeneratedRegex(@"^(.+?)\s+((?:S/\.?|US\$|\$)?\s*\d+(?:[.,]\d{3})*[.,]\d{2})\s*$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex TrailingSummaryAmountSplitRegex();
 
-    [GeneratedRegex(@"\b((?:10|15|16|17|20)\d{9})\s*\|\s*(01|03|07|08)\s*\|\s*([FBE][A-Z0-9]{3})\s*\|\s*(\d{1,8})\s*\|\s*(\d+(?:[.,]\d{2}))\s*\|\s*(\d+(?:[.,]\d{2}))(?:\s*\|\s*([0-9/\-\.]{8,10}))?", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
-    private static partial Regex SunatQrPipeSummaryRegex();
+    [GeneratedRegex(@"^\s*(?:QR|C[OÓ]DIGO\s+QR)\s*[:=-]\s*", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex QrLabelPrefixRegex();
+
+    [GeneratedRegex(@"^\d{11}$", RegexOptions.CultureInvariant)]
+    private static partial Regex ElevenDigitsRegex();
+
+    [GeneratedRegex(@"^\d{2}$", RegexOptions.CultureInvariant)]
+    private static partial Regex TwoDigitsRegex();
+
+    [GeneratedRegex(@"^(?:[FBE][A-Z0-9]{3}|\d{3,4})$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex SunatQrSeriesRegex();
+
+    [GeneratedRegex(@"^\d{1,8}$", RegexOptions.CultureInvariant)]
+    private static partial Regex SunatQrCorrelativeRegex();
+
+    [GeneratedRegex(@"^(?:MONEDA|CURRENCY)\s*[:=]\s*([A-Z]{3})$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex ExplicitQrCurrencyTagRegex();
+
+    [GeneratedRegex(@"^\d{1,3}(,\d{3})+$", RegexOptions.CultureInvariant)]
+    private static partial Regex CommaThousandsRegex();
+
+    [GeneratedRegex(@"^\d{1,3}(\.\d{3})+$", RegexOptions.CultureInvariant)]
+    private static partial Regex DotThousandsRegex();
+
+    [GeneratedRegex(@"^\d{1,2}$", RegexOptions.CultureInvariant)]
+    private static partial Regex OneOrTwoDigitsRegex();
 
     [GeneratedRegex(@"(?:RAZ[OÓ]N\s+SOCIAL|EMISOR|EMPRESA)\s*[:.-]+\s*(.+)$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex ExplicitIssuerLabelRegex();
@@ -2395,7 +3865,7 @@ public partial class ReceiptParserService : IReceiptParser
     [GeneratedRegex(@"^\s*DE\s*[:.]\s*(.+)$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex OwnerDeLineRegex();
 
-    [GeneratedRegex(@"\s+(?:R\.?\s*U\.?\s*C\.?|B[O0]LET[AÁ]|FACTUR[AÁ]|NOTA\s+DE\s+CR).*$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"\s+(?:R\.?\s*U\.?\s*C\.?|B[O0]LET[AÁ]|FACTUR[AÁ]|RECIB[O0]\s+(?:P[O0]R|DE)\s+H[O0]N[O0]RARI[O0]S|NOTA\s+DE\s+CR).*$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex RightColumnSunatTailRegex();
 
     [GeneratedRegex(@"\b(S\.?A\.?C\.?|S\.?A\.?A\.?|S\.?R\.?L\.?|E\.?I\.?R\.?L\.?|S\.?A\.?)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
@@ -2419,29 +3889,62 @@ public partial class ReceiptParserService : IReceiptParser
     [GeneratedRegex(@"\b(0?[1-9]|[12]\d|3[01])\s+(?:DE\s+)?(ENERO|FEBRERO|MARZO|ABRIL|MAYO|JUNIO|JULIO|AGOSTO|SETIEMBRE|SEPTIEMBRE|OCTUBRE|NOVIEMBRE|DICIEMBRE|ENE|FEB|MAR|ABR|MAY|JUN|JUL|AGO|SET|SEP|OCT|NOV|DIC)\s+(?:DE[L]?\s+)?(20\d{2}|\d{2})\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex TextualSpanishDateRegex();
 
-    [GeneratedRegex(@"\b(?:USD|US\$|D[OÓ]LARES(\s+AMERICANOS)?)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"(?:(?<![A-Za-z])USD(?=\b|\d)|US\$|\bD[OÓ]LARES(?:\s+AMERICANOS)?\b)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex UsdCurrencyRegex();
 
-    [GeneratedRegex(@"(?:\bPEN\b|\bSOLES\b|S/\.|SI\.)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"(?:(?<![A-Za-z])PEN(?=\b|\d)|\bSOLES\b|S/(?!N\b)\.?|SI\.|S1\.|5/\.)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex PenCurrencyRegex();
 
-    [GeneratedRegex(@"(?:OP[.\-\s]*GRAV(?:ADAS?|ACLAS?|ADA)|OPERACI[OÓ]N\s+GRAVADA|SUB\s*[-]?\s*TOTAL|VALOR\s+(?:DE\s+)?VENTA|MONTO\s+NETO|\bNETO\b)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"(?:€|£|R\$|\b(?:EUR|EUROS?|GBP|CLP|BRL|MXN|COP|ARS|BOB)\b)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex UnsupportedCurrencyRegex();
+
+    [GeneratedRegex(@"(?:OP(?:ERACIONES?)?[.\-\s]*GRAV(?:ADAS?|ACLAS?|ADA|\.)?|OPERACI[OÓ]N\s+GRAVADA|BASE\s+IMPONIBLE|SUB\s*[-]?\s*TOTAL|VALOR\s+(?:DE\s+)?VENTA|MONTO\s+NETO|\bNETO\b)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex SubtotalLineRegex();
 
-    [GeneratedRegex(@"\b(?:[Iil1]\.?G\.?[VvSs]\.?)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"(?:OP(?:ERACIONES?)?[.\-\s]*GRAV(?:ADAS?|ACLAS?|ADA|\.)?|OPERACI[OÓ]N\s+GRAVADA|BASE\s+IMPONIBLE|SUB\s*[-]?\s*TOTAL|VALOR\s+(?:DE\s+)?VENTA)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex HighPrioritySubtotalRegex();
+
+    [GeneratedRegex(@"(?:EXONERAD|INAFECT|GRATUIT|NO\s+GRAVAD|RETENCI[OÓ]N|PERCEPCI[OÓ]N|DESCUENTO|DSCTO|DCTO)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex NonSubtotalConceptRegex();
+
+    [GeneratedRegex(@"(?:RETENCI[OÓ]N|PERCEPCI[OÓ]N|DETRACCI[OÓ]N|DESCUENTO|DSCTO|DCTO|ICBPER|OTROS\s+(?:TRIBUTOS|CARGOS))", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex NonTaxConceptRegex();
+
+    [GeneratedRegex(@"(?<![A-Za-z0-9])(?:[Iil1]\.?G\.?[VvSs]\.?|[Iil1]\s*\.\s*G\s*\.\s*[Vv]\s*\.?|IMPUESTO\s+GENERAL\s+A\s+LAS\s+VENTAS)(?![A-Za-z])", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex TaxLineRegex();
 
-    [GeneratedRegex(@"(?:IMP(?:ORTE|\.)?\s+T[O0]TAL|T[O0]TAL\s+A\s+PAGAR|T[O0]TAL\s+VENTA|PRECIO\s+VENTA|T[O0]TAL\s+GENERAL|T[O0]TAL\s+PAGADO|MONTO\s+T[O0]TAL|T[O0]TAL\s*(?:S/\.?|SI\.?|US\$|\$|PEN|USD)|\bT[O0]TAL\b)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"(?:IMP(?:ORTE|\.)?\s+T[O0]TAL|T[O0]TAL\s+NETO(?:\s+(?:RECIBIDO|A\s+PAGAR|A\s+RECIBIR))?|T[O0]TAL\s+A\s+PAGAR|T[O0]TAL\s+VENTA|PRECIO\s+VENTA|T[O0]TAL\s+GENERAL|T[O0]TAL\s+PAGADO|T[O0]TAL\s+(?:POR\s+)?H[O0]N[O0]RARI[O0]S|MONTO\s+T[O0]TAL|T[O0]TAL\s*(?:S/\.?|SI\.?|US\$|\$|PEN|USD)|\bT[O0]TAL\b)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex TotalLineRegex();
 
-    [GeneratedRegex(@"(?:IMP(?:ORTE|\.)?\s+T[O0]TAL|T[O0]TAL\s+A\s+PAGAR|T[O0]TAL\s+VENTA|T[O0]TAL\s*(?:S/\.?|SI\.?))", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
-    private static partial Regex HighPriorityTotalRegex();
+    [GeneratedRegex(@"(?:IMP(?:ORTE|\.)?\s+T[O0]TAL|T[O0]TAL\s+NETO(?:\s+(?:RECIBIDO|A\s+PAGAR|A\s+RECIBIR))?|T[O0]TAL\s+A\s+PAGAR|T[O0]TAL\s+VENTA|T[O0]TAL\s+GENERAL)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex HighestPriorityTotalRegex();
 
-    [GeneratedRegex(@"\b(?:SUB\s*[-]?\s*TOTAL|OP[.\-\s]*GRAV|I\.?G\.?V\.?|IMP(?:ORTE|\.)?\s+T[O0]TAL|T[O0]TAL\s+A\s+PAGAR|\bT[O0]TAL\b)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"(?:T[O0]TAL\s*(?:S/\.?|SI\.?|US\$|\$|PEN|USD)|PRECIO\s+VENTA|MONTO\s+T[O0]TAL|T[O0]TAL\s+PAGADO|T[O0]TAL\s+(?:POR\s+)?H[O0]N[O0]RARI[O0]S)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex MediumPriorityTotalRegex();
+
+    [GeneratedRegex(@"(?<![A-Za-z0-9])(?:SUB\s*[-]?\s*TOTAL|OP(?:ERACIONES?)?[.\-\s]*GRAV|BASE\s+IMPONIBLE|I\.?\s*G\.?\s*V\.?|IMPUESTO\s+GENERAL\s+A\s+LAS\s+VENTAS|IMP(?:ORTE|\.)?\s+T[O0]TAL|T[O0]TAL\s+NETO|T[O0]TAL\s+A\s+PAGAR|RETENCI[OÓ]N|PERCEPCI[OÓ]N|DESCUENTO|ICBPER|OTROS\s+(?:TRIBUTOS|CARGOS)|T[O0]TAL\b)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex NextSummaryKeywordRegex();
 
-    [GeneratedRegex(@"(?:ICBPER|ICBP[EF]R|\bBPLR\b|OP[.\-\s]*EXONERAD|OP[.\-\s]*INAFECT|PROPINA|SERVICIO|RECARGO|DESCUENTO|REDONDEO)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"^\s*T[O0]TAL\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex LeadingTaxTotalQualifierRegex();
+
+    [GeneratedRegex(@"(?:ICBPER|ICBP[EF]R|\bBPLR\b|OP[.\-\s]*EXONERAD|OP[.\-\s]*INAFECT|PROPINA|SERVICIO|RECARGO|DESCUENTO|REDONDEO|RETENCI[OÓ]N|PERCEPCI[OÓ]N)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex OtherChargesRegex();
+
+    [GeneratedRegex(@"(?<![A-Za-z0-9.,])([+-]?\d[\d.,]*|[+-]?[.,]\d+)(?![0-9])", RegexOptions.CultureInvariant)]
+    private static partial Regex StrictAmountTokenCandidateRegex();
+
+    [GeneratedRegex(@"(?:S/(?!N\b)\.?|US\$|\$|€|£|R\$|\b(?:PEN|USD|EUR|GBP|SOLES|D[OÓ]LARES|EUROS?)\b)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex CurrencyPrefixCleanupRegex();
+
+    [GeneratedRegex(@"(?:\bM\.?\s*N\.?\b|\bM/N\b|\bNUEVOS?\s+SOLES\b|\bAMERICANOS?\b)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex LabelCurrencyQualifierCleanupRegex();
+
+    [GeneratedRegex(@"(?:S/(?!N\b)\.?|US\$|\$|€|£|R\$|\b(?:PEN|USD|EUR))\s*$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex TrailingCurrencyBeforeTokenRegex();
+
+    [GeneratedRegex(@"^[:\s]*(?:S/?\.?|US\$|\$|€|£|PEN|USD|EUR)?\s*[:\s]*([+-]?\d[\d.,]*|[+-]?[.,]\d+)\s*(?:S/\.?|PEN|USD|EUR|SOLES|M\.?N\.?)?\s*$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex StandaloneStrictCandidateLineRegex();
 
     [GeneratedRegex(@"\b(?:YAPE|PLIN|PAGOS?\s+REALIZADOS?)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex PaymentLineRegex();
@@ -2467,13 +3970,25 @@ public partial class ReceiptParserService : IReceiptParser
     [GeneratedRegex(@"\b(?:SI\.|S1\.|5/\.)\s*", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex NoisySolesSymbolRegex();
 
+    [GeneratedRegex(@"(S/(?!N\b)\.?|US\$|\$|€|£|R\$)(?=[+-]?\d)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex GluedCurrencySymbolPrefixRegex();
+
+    [GeneratedRegex(@"(?<![A-Za-z])(PEN|USD|EUR)(?=[+-]?\d)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex GluedCurrencyCodePrefixRegex();
+
+    [GeneratedRegex(@"(\d[\d.,]*[.,])([0-9Oo]{2})(?![A-Za-z0-9])", RegexOptions.CultureInvariant)]
+    private static partial Regex ContextualDecimalTailLetterZeroRegex();
+
+    [GeneratedRegex(@"(?<![A-Za-z0-9])(\d+[Oo]+)([.,]\d{2})(?![A-Za-z0-9])", RegexOptions.CultureInvariant)]
+    private static partial Regex ContextualIntPartLetterZeroRegex();
+
     [GeneratedRegex(@"(?<![A-Za-z0-9])[Iil|!]\s*(\d)([0-9?])(?![A-Za-z0-9])", RegexOptions.CultureInvariant)]
     private static partial Regex NoisyLeadingOneCentsRegex();
 
-    [GeneratedRegex(@"(?<![A-Za-z0-9])[UuOo)]\s*[.,]?\s*00\b", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"(?<![A-Za-z0-9])[UuOo]\s*[.,]?\s*00\b", RegexOptions.CultureInvariant)]
     private static partial Regex NoisyZeroAmountRegex();
 
-    [GeneratedRegex(@"(\d{1,5})\s*['’,]\s*[0Oo]+\b", RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"(\d{1,5})\s*['’,]\s*[Oo]+\b", RegexOptions.CultureInvariant)]
     private static partial Regex NoisyDecimalTailRegex();
 
     [GeneratedRegex(@"(\d)\s*([.,])\s*(\d{2})\b", RegexOptions.CultureInvariant)]

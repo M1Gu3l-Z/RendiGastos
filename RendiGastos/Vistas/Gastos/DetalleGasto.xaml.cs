@@ -1,6 +1,7 @@
 using System.Threading;
 using Microsoft.Maui.ApplicationModel;
 using RendiGastos.Modelos.Gastos;
+using RendiGastos.Modelos.Rendiciones;
 using RendiGastos.Servicios.Autenticacion;
 using RendiGastos.Servicios.Gastos;
 using RendiGastos.Servicios.Rendiciones;
@@ -18,6 +19,9 @@ public partial class DetalleGasto : ContentPage
     private long _gastoActualGeneracion;
     private string? _gastoActualUid;
     private long _solicitudCargaId;
+    private long _operacionAccionId;
+    private bool _ocupado;
+    private bool _navegando;
 
     public string? GastoId { get; set; }
 
@@ -68,22 +72,29 @@ public partial class DetalleGasto : ContentPage
         }
     }
 
+    private static bool EsUidAutenticadoValido(string? uid)
+    {
+        return !string.IsNullOrWhiteSpace(uid) &&
+               !string.Equals(uid, "usuario_local", StringComparison.OrdinalIgnoreCase);
+    }
+
     private (long Generacion, string? Uid) ObtenerInstantaneaSesion()
     {
         var auth = ObtenerServicioAutenticacion();
         if (auth is AutenticacionServicio authConcreto)
-            return authConcreto.ObtenerInstantaneaSesion();
+        {
+            var (generacion, uid) = authConcreto.ObtenerInstantaneaSesion();
+            return (generacion, EsUidAutenticadoValido(uid) ? uid : null);
+        }
 
-        return (0, auth?.ObtenerUidActual());
+        var uidActual = auth?.ObtenerUidActual();
+        return (0, EsUidAutenticadoValido(uidActual) ? uidActual : null);
     }
 
     private bool EsSesionVigente(long generacionEsperada, string? uidEsperado)
     {
-        if (string.IsNullOrWhiteSpace(uidEsperado) ||
-            string.Equals(uidEsperado, "usuario_local", StringComparison.OrdinalIgnoreCase))
-        {
+        if (!EsUidAutenticadoValido(uidEsperado))
             return false;
-        }
 
         var auth = ObtenerServicioAutenticacion();
         if (auth is AutenticacionServicio authConcreto)
@@ -92,37 +103,62 @@ public partial class DetalleGasto : ContentPage
         return string.Equals(auth?.ObtenerUidActual(), uidEsperado, StringComparison.Ordinal);
     }
 
+    private bool EsCargaVigente(long generacionEsperada, string uidEsperado, long solicitudId)
+    {
+        return solicitudId == Volatile.Read(ref _solicitudCargaId) &&
+               EsSesionVigente(generacionEsperada, uidEsperado);
+    }
+
     private void OnSesionCambiada()
     {
         Interlocked.Increment(ref _solicitudCargaId);
+        Interlocked.Increment(ref _operacionAccionId);
         MainThread.BeginInvokeOnMainThread(() =>
         {
             var (generacion, uid) = ObtenerInstantaneaSesion();
             if (generacion != _generacionSesionActual ||
                 !string.Equals(uid, _uidSesionActual, StringComparison.Ordinal) ||
-                string.IsNullOrWhiteSpace(uid))
+                !EsUidAutenticadoValido(uid))
             {
                 _generacionSesionActual = generacion;
-                _uidSesionActual = uid;
+                _uidSesionActual = EsUidAutenticadoValido(uid) ? uid : null;
                 LimpiarDetalleActual(mostrarNoEncontrado: false);
             }
         });
     }
 
-    private void LimpiarDetalleActual(bool mostrarNoEncontrado)
+    private void LimpiarDetalleActual(bool mostrarNoEncontrado, string? titulo = null, string? subtitulo = null)
     {
         _gastoActual = null;
         _gastoActualGeneracion = 0;
         _gastoActualUid = null;
+        _ocupado = false;
+        _navegando = false;
         BtnEliminar.IsVisible = false;
         CardPrincipal.IsVisible = false;
         CardDetalles.IsVisible = false;
+        SeccionProveedor.IsVisible = false;
+        SeccionItemsResumen.IsVisible = false;
+        LblProveedor.Text = string.Empty;
+        LblItemsResumen.Text = string.Empty;
+        LblRendicionAsociada.Text = string.Empty;
+        LblSubtotal.Text = "No registrado";
+        LblSubtotal.TextColor = Color.FromArgb("#15345B");
+        LblIgv.Text = "No registrado";
+        LblIgv.TextColor = Color.FromArgb("#15345B");
+        LblNoEncontradoTitulo.Text = string.IsNullOrWhiteSpace(titulo) ? "Gasto no encontrado" : titulo;
+        LblNoEncontradoSubtitulo.Text = string.IsNullOrWhiteSpace(subtitulo)
+            ? "El comprobante solicitado no está disponible para tu sesión actual."
+            : subtitulo;
         BorderNoEncontrado.IsVisible = mostrarNoEncontrado;
     }
 
     protected override async void OnAppearing()
     {
         base.OnAppearing();
+        Interlocked.Increment(ref _operacionAccionId);
+        _ocupado = false;
+        _navegando = false;
         SuscribirCambiosSesion();
 
         var solicitudId = Interlocked.Increment(ref _solicitudCargaId);
@@ -138,6 +174,8 @@ public partial class DetalleGasto : ContentPage
         _generacionSesionActual = generacion;
         _uidSesionActual = uid;
 
+        // GastoId ya viene decodificado por MAUI Shell QueryProperty;
+        // ExtraerIdDeUrl solo decodifica una vez la URL cruda de respaldo.
         var id = GastoId;
         if (string.IsNullOrWhiteSpace(id))
         {
@@ -160,7 +198,50 @@ public partial class DetalleGasto : ContentPage
             return null;
 
         var match = System.Text.RegularExpressions.Regex.Match(url, @"[?&]id=([^&?]+)");
-        return match.Success ? match.Groups[1].Value : null;
+        return match.Success ? Uri.UnescapeDataString(match.Groups[1].Value) : null;
+    }
+
+    private static (string Codigo, string Simbolo, string Etiqueta) ResolverMonedaDetalle(Gasto gasto)
+    {
+        var monedaCruda = gasto.Moneda?.Trim() ?? string.Empty;
+        var monedaUpper = monedaCruda.ToUpperInvariant();
+        var simboloCrudo = gasto.SimboloMoneda?.Trim() ?? string.Empty;
+        var simboloUpper = simboloCrudo.ToUpperInvariant();
+
+        if (monedaUpper is "USD" or "$" or "US$" or "DOLARES" or "DÓLARES")
+            return ("USD", "$", "USD · Dólares ($)");
+
+        if (monedaUpper is "PEN" or "S/" or "S/." or "SOLES" or "NUEVOS SOLES")
+            return ("PEN", "S/", "PEN · Soles (S/)");
+
+        if (string.IsNullOrEmpty(monedaUpper))
+        {
+            if (simboloUpper is "$" or "US$" or "USD")
+                return ("USD", "$", "USD · Dólares ($)");
+
+            if (string.IsNullOrEmpty(simboloUpper) || simboloUpper is "S/" or "S/." or "PEN")
+                return ("PEN", "S/", "PEN · Soles (S/)");
+
+            return (simboloUpper, simboloCrudo, simboloCrudo);
+        }
+
+        string simboloReal = !string.IsNullOrWhiteSpace(simboloCrudo) &&
+                             !string.Equals(simboloCrudo, "S/", StringComparison.OrdinalIgnoreCase) &&
+                             !string.Equals(simboloCrudo, "S/.", StringComparison.OrdinalIgnoreCase)
+            ? simboloCrudo
+            : monedaUpper;
+        return (monedaUpper, simboloReal, $"{monedaUpper} ({simboloReal})");
+    }
+
+    private static string EtiquetaEstadoRendicion(string? estado)
+    {
+        if (string.Equals(estado, "Enviada", StringComparison.OrdinalIgnoreCase))
+            return "Pendiente de envío";
+        if (string.Equals(estado, "Aprobada", StringComparison.OrdinalIgnoreCase))
+            return "Aprobada";
+        if (string.Equals(estado, "Rechazada", StringComparison.OrdinalIgnoreCase))
+            return "Rechazada";
+        return "Borrador";
     }
 
     private async Task CargarDetalleAsync(string id, long generacion, string uid, long solicitudId)
@@ -168,26 +249,57 @@ public partial class DetalleGasto : ContentPage
         try
         {
             var gasto = await _gastoServicio.ObtenerGastoPorIdAsync(id);
+            var errorConsulta = _gastoServicio.UltimoError;
 
-            if (solicitudId != Volatile.Read(ref _solicitudCargaId) ||
-                !EsSesionVigente(generacion, uid))
+            if (!EsCargaVigente(generacion, uid, solicitudId))
+                return;
+
+            if (gasto is null)
             {
+                if (!string.IsNullOrWhiteSpace(errorConsulta))
+                {
+                    LimpiarDetalleActual(
+                        mostrarNoEncontrado: true,
+                        titulo: "No se pudo cargar el gasto",
+                        subtitulo: "Ocurrió un problema al consultar el registro. Intenta nuevamente.");
+                }
+                else
+                {
+                    LimpiarDetalleActual(mostrarNoEncontrado: true);
+                }
                 return;
             }
 
-            if (gasto is null || !string.Equals(gasto.UsuarioId, uid, StringComparison.Ordinal))
+            if (!string.Equals(gasto.UsuarioId, uid, StringComparison.Ordinal))
             {
                 LimpiarDetalleActual(mostrarNoEncontrado: true);
                 return;
+            }
+
+            Rendicion? rendicionAsociada = null;
+            if (!string.IsNullOrWhiteSpace(gasto.RendicionId))
+            {
+                var rendicionServicio = Handler?.MauiContext?.Services.GetService<IRendicionServicio>()
+                                        ?? IPlatformApplication.Current?.Services?.GetService<IRendicionServicio>();
+                if (rendicionServicio is not null)
+                {
+                    var rendicionCandidata = await rendicionServicio.ObtenerRendicionPorIdAsync(gasto.RendicionId);
+                    if (!EsCargaVigente(generacion, uid, solicitudId))
+                        return;
+
+                    if (rendicionCandidata is not null &&
+                        string.Equals(rendicionCandidata.UsuarioId, uid, StringComparison.Ordinal))
+                    {
+                        rendicionAsociada = rendicionCandidata;
+                    }
+                }
             }
 
             _gastoActual = gasto;
             _gastoActualGeneracion = generacion;
             _gastoActualUid = uid;
 
-            string simbolo = string.Equals(gasto.Moneda, "USD", StringComparison.OrdinalIgnoreCase)
-                ? "$"
-                : (!string.IsNullOrWhiteSpace(gasto.SimboloMoneda) ? gasto.SimboloMoneda : "S/");
+            var (_, simbolo, etiquetaMoneda) = ResolverMonedaDetalle(gasto);
             LblSimboloMoneda.Text = simbolo;
             LblMonto.Text = gasto.Monto.ToString("N2");
             LblEstado.Text = gasto.Estado;
@@ -195,11 +307,43 @@ public partial class DetalleGasto : ContentPage
 
             LblOrigen.Text = gasto.OrigenScanit ? "Scanit 2.0 ⚡" : "Registro Manual";
             LblDescripcion.Text = gasto.Descripcion;
+            LblMoneda.Text = etiquetaMoneda;
+
+            var proveedor = gasto.Comprobante?.RazonSocialEmisor?.Trim() ?? string.Empty;
+            if (!string.IsNullOrWhiteSpace(proveedor) &&
+                !string.Equals(proveedor, gasto.Descripcion?.Trim(), StringComparison.OrdinalIgnoreCase))
+            {
+                LblProveedor.Text = proveedor;
+                SeccionProveedor.IsVisible = true;
+            }
+            else
+            {
+                LblProveedor.Text = string.Empty;
+                SeccionProveedor.IsVisible = false;
+            }
+
             LblFecha.Text = gasto.Fecha.ToString("dd/MM/yyyy");
             LblCategoria.Text = gasto.Categoria?.Nombre ?? "Servicios y Otros";
+
+            if (string.IsNullOrWhiteSpace(gasto.RendicionId))
+            {
+                LblRendicionAsociada.Text = "Sin rendición asignada";
+            }
+            else if (rendicionAsociada is not null)
+            {
+                string tituloRend = string.IsNullOrWhiteSpace(rendicionAsociada.Titulo)
+                    ? "Rendición vinculada"
+                    : rendicionAsociada.Titulo.Trim();
+                LblRendicionAsociada.Text = $"{tituloRend} · {EtiquetaEstadoRendicion(rendicionAsociada.Estado)}";
+            }
+            else
+            {
+                LblRendicionAsociada.Text = "Rendición vinculada";
+            }
+
             LblComprobante.Text = !string.IsNullOrWhiteSpace(gasto.Comprobante?.TipoComprobante)
                 ? gasto.Comprobante.TipoComprobante
-                : "Factura / Boleta";
+                : "No especificado";
             LblRuc.Text = !string.IsNullOrWhiteSpace(gasto.Comprobante?.RucEmisor)
                 ? gasto.Comprobante.RucEmisor
                 : "No especificado";
@@ -207,39 +351,33 @@ public partial class DetalleGasto : ContentPage
                 ? gasto.Comprobante.SerieNumero
                 : "No especificado";
 
-            decimal subtotal = gasto.Comprobante is { Subtotal: > 0 }
-                ? gasto.Comprobante.Subtotal
-                : Math.Round(gasto.Monto / 1.18m, 2);
-            decimal igv = gasto.Comprobante is { Igv: > 0 }
-                ? gasto.Comprobante.Igv
-                : Math.Round(gasto.Monto - subtotal, 2);
+            // Regla GA-FIN-02 / DEF-GAS-05: nunca fabricar un IGV inexistente en pantalla
+            // ni presentar componentes desconocidos como importes iguales a cero.
+            var desgloseDetalle = PoliticaFinancieraGastos.FormatearDesgloseDetalle(gasto.Comprobante, simbolo);
+            LblSubtotal.Text = desgloseDetalle.TextoSubtotal;
+            LblSubtotal.TextColor = Color.FromArgb(desgloseDetalle.SubtotalRequiereRevision ? "#B45309" : "#15345B");
+            LblIgv.Text = desgloseDetalle.TextoIgv;
+            LblIgv.TextColor = Color.FromArgb(desgloseDetalle.IgvRequiereRevision ? "#B45309" : "#15345B");
 
-            LblSubtotal.Text = $"{simbolo} {subtotal:N2}";
-            LblIgv.Text = $"{simbolo} {igv:N2}";
+            var itemsResumen = gasto.Comprobante?.ItemsResumen?.Trim() ?? string.Empty;
+            if (!string.IsNullOrWhiteSpace(itemsResumen))
+            {
+                LblItemsResumen.Text = itemsResumen;
+                SeccionItemsResumen.IsVisible = true;
+            }
+            else
+            {
+                LblItemsResumen.Text = string.Empty;
+                SeccionItemsResumen.IsVisible = false;
+            }
 
             bool puedeEliminar = !string.Equals(gasto.Estado, "Aprobado", StringComparison.OrdinalIgnoreCase) &&
                                  !string.Equals(gasto.Estado, "Rechazado", StringComparison.OrdinalIgnoreCase);
 
             if (puedeEliminar && !string.IsNullOrWhiteSpace(gasto.RendicionId))
             {
-                var rendicionServicio = Handler?.MauiContext?.Services.GetService<IRendicionServicio>()
-                                        ?? IPlatformApplication.Current?.Services?.GetService<IRendicionServicio>();
-                if (rendicionServicio is not null)
-                {
-                    var rendicionAsociada = await rendicionServicio.ObtenerRendicionPorIdAsync(gasto.RendicionId);
-                    if (solicitudId != Volatile.Read(ref _solicitudCargaId) ||
-                        !EsSesionVigente(generacion, uid))
-                    {
-                        return;
-                    }
-
-                    puedeEliminar = rendicionAsociada is not null &&
-                                    string.Equals(rendicionAsociada.Estado, "Borrador", StringComparison.OrdinalIgnoreCase);
-                }
-                else
-                {
-                    puedeEliminar = false;
-                }
+                puedeEliminar = rendicionAsociada is not null &&
+                                string.Equals(rendicionAsociada.Estado, "Borrador", StringComparison.OrdinalIgnoreCase);
             }
 
             BtnEliminar.IsVisible = puedeEliminar;
@@ -250,9 +388,12 @@ public partial class DetalleGasto : ContentPage
         catch (Exception ex)
         {
             System.Diagnostics.Debug.WriteLine($"Error al cargar detalle: {ex.Message}");
-            if (solicitudId == Volatile.Read(ref _solicitudCargaId) && EsSesionVigente(generacion, uid))
+            if (EsCargaVigente(generacion, uid, solicitudId))
             {
-                LimpiarDetalleActual(mostrarNoEncontrado: true);
+                LimpiarDetalleActual(
+                    mostrarNoEncontrado: true,
+                    titulo: "No se pudo cargar el gasto",
+                    subtitulo: "Ocurrió un problema al consultar el registro. Intenta nuevamente.");
             }
         }
     }
@@ -287,51 +428,103 @@ public partial class DetalleGasto : ContentPage
 
     private async void OnEliminarClicked(object? sender, EventArgs e)
     {
+        if (_ocupado || _navegando)
+            return;
+
         var gasto = _gastoActual;
         var generacion = _gastoActualGeneracion;
         var uid = _gastoActualUid;
-        if (gasto is null || string.IsNullOrWhiteSpace(gasto.Id) || !EsSesionVigente(generacion, uid))
-            return;
-
-        bool confirmar = await DisplayAlertAsync(
-            "Eliminar gasto",
-            $"¿Deseas eliminar el gasto \"{gasto.Descripcion}\"?",
-            "Sí, eliminar",
-            "Cancelar");
-
-        if (!confirmar)
-            return;
-
-        if (!EsSesionVigente(generacion, uid) || !ReferenceEquals(_gastoActual, gasto))
-            return;
-
-        bool eliminado = _gastoServicio is GastoServicio gastoServicioConcreto
-            ? await gastoServicioConcreto.EliminarGastoSiSesionVigenteAsync(gasto.Id, generacion, uid)
-            : await _gastoServicio.EliminarGastoAsync(gasto.Id);
-
-        if (!EsSesionVigente(generacion, uid))
-            return;
-
-        if (eliminado)
+        if (gasto is null ||
+            string.IsNullOrWhiteSpace(gasto.Id) ||
+            !EsSesionVigente(generacion, uid) ||
+            !string.Equals(gasto.UsuarioId, uid, StringComparison.Ordinal))
         {
-            LimpiarDetalleActual(mostrarNoEncontrado: false);
-            if (Shell.Current is not null)
+            return;
+        }
+
+        long accionId = Interlocked.Increment(ref _operacionAccionId);
+        _ocupado = true;
+        try
+        {
+            bool confirmar = await DisplayAlertAsync(
+                "Eliminar gasto",
+                $"¿Deseas eliminar el gasto \"{gasto.Descripcion}\"?",
+                "Sí, eliminar",
+                "Cancelar");
+
+            if (!confirmar)
+                return;
+
+            if (accionId != Volatile.Read(ref _operacionAccionId) ||
+                !EsSesionVigente(generacion, uid) ||
+                !ReferenceEquals(_gastoActual, gasto) ||
+                !string.Equals(gasto.UsuarioId, uid, StringComparison.Ordinal))
             {
-                await Shell.Current.GoToAsync("..", animate: false);
+                return;
+            }
+
+            bool eliminado = _gastoServicio is GastoServicio gastoServicioConcreto
+                ? await gastoServicioConcreto.EliminarGastoSiSesionVigenteAsync(gasto.Id, generacion, uid)
+                : await _gastoServicio.EliminarGastoAsync(gasto.Id);
+            var mensajeErrorServicio = _gastoServicio.UltimoError;
+
+            if (!EsSesionVigente(generacion, uid))
+                return;
+
+            if (eliminado)
+            {
+                LimpiarDetalleActual(mostrarNoEncontrado: false);
+                if (Shell.Current is not null)
+                {
+                    await Shell.Current.GoToAsync("..", animate: false);
+                }
+            }
+            else
+            {
+                string mensajeError = !string.IsNullOrWhiteSpace(mensajeErrorServicio)
+                    ? mensajeErrorServicio
+                    : "No se pudo eliminar el gasto.";
+                await DisplayAlertAsync("Error", mensajeError, "Aceptar");
             }
         }
-        else
+        catch (Exception ex)
         {
-            string mensajeError = _gastoServicio.UltimoError ?? "No se pudo eliminar el gasto.";
-            await DisplayAlertAsync("Error", mensajeError, "Aceptar");
+            System.Diagnostics.Debug.WriteLine($"[DETALLEGASTO] Error eliminando gasto: {ex.Message}");
+            if (accionId == Volatile.Read(ref _operacionAccionId) && EsSesionVigente(generacion, uid))
+            {
+                await DisplayAlertAsync("Error", "No se pudo eliminar el gasto. Intenta nuevamente.", "Aceptar");
+            }
+        }
+        finally
+        {
+            if (accionId == Volatile.Read(ref _operacionAccionId))
+            {
+                _ocupado = false;
+            }
         }
     }
 
     private async void OnVolverClicked(object? sender, EventArgs e)
     {
-        if (Shell.Current is not null)
+        if (_ocupado || _navegando || Shell.Current is null)
+            return;
+
+        long accionId = Interlocked.Increment(ref _operacionAccionId);
+        _navegando = true;
+        try
         {
             await Shell.Current.GoToAsync("..", animate: false);
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[DETALLEGASTO] Error al regresar: {ex.Message}");
+        }
+        finally
+        {
+            if (accionId == Volatile.Read(ref _operacionAccionId))
+            {
+                _navegando = false;
+            }
         }
     }
 }

@@ -28,7 +28,12 @@ public enum ReceiptDocumentType
     /// <summary>
     /// Ticket de máquina registradora o recibo simple.
     /// </summary>
-    Ticket = 4
+    Ticket = 4,
+
+    /// <summary>
+    /// Recibo por honorarios electrónico o físico (SUNAT Catálogo N.° 01 código 02).
+    /// </summary>
+    ReciboPorHonorarios = 5
 }
 
 /// <summary>

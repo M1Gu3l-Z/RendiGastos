@@ -14,6 +14,7 @@ using RendiGastos.Scanit.Interfaces;
 using RendiGastos.Scanit.Modelos;
 using RendiGastos.Servicios.Autenticacion;
 using RendiGastos.Servicios.Gastos;
+using RendiGastos.Vistas.Gastos;
 
 namespace RendiGastos.Vistas.Scanit;
 
@@ -28,10 +29,23 @@ public partial class Scanit : ContentPage
     private AutenticacionServicio? _authSuscrito;
     private long _generacionSesionActual;
     private string? _uidSesionActual;
+    private long _operacionGuardadoId;
+    private long _receiptGeneracionSesion;
+    private string? _receiptUidSesion;
+    private string? _montoTextoInicialOcr;
     private CancellationTokenSource? _operacionCts;
     private readonly object _ctsSync = new();
+    private enum OrigenMonedaScanit
+    {
+        Desconocida = 0,
+        ReconocidaOcr = 1,
+        SeleccionadaManualmente = 2
+    }
+
     private List<CategoriaGasto> _categorias = new();
     private string _monedaPreferida = "PEN";
+    private OrigenMonedaScanit _origenMonedaReceipt = OrigenMonedaScanit.Desconocida;
+    private string? _monedaConfirmadaUsuario;
     private bool _procesando;
 
     private static readonly Color ColorPrimario = Color.FromArgb("#173847");
@@ -97,18 +111,26 @@ public partial class Scanit : ContentPage
         }
     }
 
+    private static bool EsUidAutenticadoValido(string? uid)
+    {
+        return !string.IsNullOrWhiteSpace(uid) &&
+               !string.Equals(uid, "usuario_local", StringComparison.OrdinalIgnoreCase);
+    }
+
     private void OnSesionCambiada()
     {
+        Interlocked.Increment(ref _operacionGuardadoId);
         CancelarOperacionActiva();
         MainThread.BeginInvokeOnMainThread(() =>
         {
             var (generacion, uid) = ObtenerInstantaneaSesion();
             if (generacion != _generacionSesionActual ||
                 !string.Equals(uid, _uidSesionActual, StringComparison.Ordinal) ||
-                string.IsNullOrWhiteSpace(uid))
+                !EsUidAutenticadoValido(uid))
             {
                 _generacionSesionActual = generacion;
-                _uidSesionActual = uid;
+                _uidSesionActual = EsUidAutenticadoValido(uid) ? uid : null;
+                _procesando = false;
                 _monedaPreferida = "PEN";
                 ActualizarEstiloMoneda();
                 LimpiarEstadoActual();
@@ -120,14 +142,18 @@ public partial class Scanit : ContentPage
     {
         var auth = ObtenerServicioAutenticacion();
         if (auth is AutenticacionServicio authConcreto)
-            return authConcreto.ObtenerInstantaneaSesion();
+        {
+            var (generacion, uid) = authConcreto.ObtenerInstantaneaSesion();
+            return (generacion, EsUidAutenticadoValido(uid) ? uid : null);
+        }
 
-        return (0, auth?.ObtenerUidActual());
+        var uidActual = auth?.ObtenerUidActual();
+        return (0, EsUidAutenticadoValido(uidActual) ? uidActual : null);
     }
 
     private bool EsSesionVigente(long generacionEsperada, string? uidEsperado)
     {
-        if (string.IsNullOrWhiteSpace(uidEsperado))
+        if (!EsUidAutenticadoValido(uidEsperado))
             return false;
 
         var auth = ObtenerServicioAutenticacion();
@@ -577,7 +603,6 @@ public partial class Scanit : ContentPage
         }
 
         var imagenRuta = _scanResult.ProcessedImagePath;
-        var monedaOperacion = _monedaPreferida;
         _procesando = true;
         var cts = IniciarOperacionCts();
         var authConcreto = ObtenerServicioAutenticacion() as AutenticacionServicio ?? AutenticacionServicio.InstanciaActiva;
@@ -622,14 +647,17 @@ public partial class Scanit : ContentPage
 
             receiptData.ImagePath = imagenRuta;
 
-            // Si el usuario seleccionó USD como moneda preferida y el OCR no detectó explícitamente S/ con alta confianza
-            if (monedaOperacion == "USD" && receiptData.GetFieldConfidence(ReceiptFieldNames.Currency) <= 0.76)
-            {
-                receiptData.Currency = "USD";
-                receiptData.CurrencySymbol = "US$";
-            }
+            // D2 / REG-OCR-05: No atribuir al OCR una moneda seleccionada como preferencia previa ni sobrescribir contradicciones.
+            // Conservar estrictamente el estado real reconocido por OCR (PEN/USD) o Desconocida para resolución explícita.
+            _monedaConfirmadaUsuario = null;
+            _origenMonedaReceipt = TryResolverMonedaOcr(receiptData, out _, out _) &&
+                                   !receiptData.IsFieldDoubtful(ReceiptFieldNames.Currency)
+                ? OrigenMonedaScanit.ReconocidaOcr
+                : OrigenMonedaScanit.Desconocida;
 
             _ultimoReceipt = receiptData;
+            _receiptGeneracionSesion = generacion;
+            _receiptUidSesion = uid;
 
             if (_categorias.Count == 0)
             {
@@ -678,7 +706,7 @@ public partial class Scanit : ContentPage
     private void MostrarResultadoComprobante(ReceiptData receipt, OcrResult ocrResult)
     {
         // 1. Poblar formulario editable rápido
-        string tipoTexto = FormatearTipoDocumento(receipt.DocumentType);
+        string tipoTexto = ResolverTipoComprobanteParaGasto(receipt);
         string emisor = !string.IsNullOrWhiteSpace(receipt.EmitterName)
             ? receipt.EmitterName
             : (receipt.Items.FirstOrDefault()?.Description ?? "Consumo comercial");
@@ -687,11 +715,23 @@ public partial class Scanit : ContentPage
             ? $" ({receipt.SeriesAndNumber})"
             : string.Empty;
 
+        bool monedaEfectivaOk = TryResolverMonedaEfectiva(receipt, out string codigoMonedaPreview, out string simboloMonedaPreview, out bool monedaManualPreview);
+
         TxtOcrDescripcion.Text = $"{emisor}{serieTexto}";
-        LblTituloMontoOcr.Text = $"Importe Total ({receipt.CurrencySymbol}) *";
-        TxtOcrMonto.Text = receipt.Total.HasValue
-            ? receipt.Total.Value.ToString("0.00", CultureInfo.InvariantCulture)
-            : string.Empty;
+        LblTituloMontoOcr.Text = monedaEfectivaOk
+            ? $"Importe Total ({simboloMonedaPreview}) *"
+            : "Importe Total (Moneda por confirmar) *";
+        if (receipt.Total.HasValue && receipt.Total.Value > 0m)
+        {
+            TxtOcrMonto.Text = PoliticaFinancieraGastos.TryValidarImporteTotalDecimal(receipt.Total.Value, out _)
+                ? receipt.Total.Value.ToString("0.00", CultureInfo.InvariantCulture)
+                : receipt.Total.Value.ToString(CultureInfo.InvariantCulture);
+        }
+        else
+        {
+            TxtOcrMonto.Text = string.Empty;
+        }
+        _montoTextoInicialOcr = TxtOcrMonto.Text;
         DpOcrFecha.Date = receipt.IssueDate ?? DateTime.Today;
 
         // Auto-categorizar según palabras clave del comprobante
@@ -728,7 +768,8 @@ public partial class Scanit : ContentPage
         ReceiptDetailsContainer.Children.Clear();
 
         AgregarCampo(ReceiptDetailsContainer, "Tipo de comprobante", tipoTexto,
-            receipt.GetFieldConfidence(ReceiptFieldNames.DocumentType));
+            receipt.GetFieldConfidence(ReceiptFieldNames.DocumentType),
+            receipt.IsFieldDoubtful(ReceiptFieldNames.DocumentType));
 
         if (!string.IsNullOrWhiteSpace(receipt.EmitterTaxId))
         {
@@ -758,29 +799,51 @@ public partial class Scanit : ContentPage
                 receipt.IsFieldDoubtful(ReceiptFieldNames.IssueDate));
         }
 
-        AgregarCampo(ReceiptDetailsContainer, "Moneda", $"{receipt.CurrencySymbol} ({receipt.Currency})",
-            receipt.GetFieldConfidence(ReceiptFieldNames.Currency));
-
-        if (receipt.Subtotal.HasValue)
+        if (monedaManualPreview && monedaEfectivaOk)
         {
-            AgregarCampo(ReceiptDetailsContainer, "Op. Gravada / Subtotal", $"{receipt.CurrencySymbol} {receipt.Subtotal.Value:N2}",
-                receipt.GetFieldConfidence(ReceiptFieldNames.Subtotal),
-                receipt.IsFieldDoubtful(ReceiptFieldNames.Subtotal));
+            // No atribuir confianza OCR a una moneda seleccionada manualmente por el usuario (D2).
+            AgregarCampo(ReceiptDetailsContainer, "Moneda", $"{simboloMonedaPreview} ({codigoMonedaPreview}) · Seleccionada manualmente",
+                0,
+                dudoso: false);
+        }
+        else if (monedaEfectivaOk)
+        {
+            AgregarCampo(ReceiptDetailsContainer, "Moneda", $"{simboloMonedaPreview} ({codigoMonedaPreview})",
+                receipt.GetFieldConfidence(ReceiptFieldNames.Currency),
+                receipt.IsFieldDoubtful(ReceiptFieldNames.Currency));
+        }
+        else
+        {
+            AgregarCampo(ReceiptDetailsContainer, "Moneda", "No reconocida (seleccionar PEN o USD)",
+                0,
+                dudoso: true);
         }
 
-        if (receipt.TaxAmount.HasValue)
-        {
-            AgregarCampo(ReceiptDetailsContainer, "IGV (18%)", $"{receipt.CurrencySymbol} {receipt.TaxAmount.Value:N2}",
-                receipt.GetFieldConfidence(ReceiptFieldNames.TaxAmount),
-                receipt.IsFieldDoubtful(ReceiptFieldNames.TaxAmount));
-        }
+        string simboloParaDesglose = monedaEfectivaOk ? simboloMonedaPreview : string.Empty;
+        var vistaPreviaTributaria = PoliticaFinancieraGastos.ResolverPresentacionVistaPreviaTributaria(receipt, simboloParaDesglose);
+
+        AgregarCampo(ReceiptDetailsContainer, "Op. Gravada / Subtotal",
+            vistaPreviaTributaria.TextoSubtotal,
+            vistaPreviaTributaria.ConfianzaSubtotal,
+            vistaPreviaTributaria.SubtotalDudoso);
+
+        AgregarCampo(ReceiptDetailsContainer, "IGV",
+            vistaPreviaTributaria.TextoIgv,
+            vistaPreviaTributaria.ConfianzaIgv,
+            vistaPreviaTributaria.IgvDudoso);
 
         if (receipt.Total.HasValue)
         {
-            AgregarCampo(ReceiptDetailsContainer, "IMPORTE TOTAL", $"{receipt.CurrencySymbol} {receipt.Total.Value:N2}",
+            bool totalValido = PoliticaFinancieraGastos.TryValidarImporteTotalDecimal(receipt.Total.Value, out _);
+            string prefijoTotal = string.IsNullOrWhiteSpace(simboloParaDesglose) ? string.Empty : $"{simboloParaDesglose} ";
+            AgregarCampo(ReceiptDetailsContainer, "IMPORTE TOTAL", $"{prefijoTotal}{receipt.Total.Value:N2}",
                 receipt.GetFieldConfidence(ReceiptFieldNames.Total),
-                receipt.IsFieldDoubtful(ReceiptFieldNames.Total),
+                !totalValido || receipt.IsFieldDoubtful(ReceiptFieldNames.Total),
                 esTotal: true);
+        }
+        else
+        {
+            AgregarCampo(ReceiptDetailsContainer, "IMPORTE TOTAL", "No reconocido", 0, dudoso: true, esTotal: true);
         }
 
         // Ítems detectados
@@ -922,18 +985,81 @@ public partial class Scanit : ContentPage
         }
     }
 
-    private static string FormatearTipoDocumento(ReceiptDocumentType docType) => docType switch
-    {
-        ReceiptDocumentType.Factura => "Factura Electrónica",
-        ReceiptDocumentType.Boleta => "Boleta de Venta",
-        ReceiptDocumentType.NotaDeCredito => "Nota de Crédito",
-        ReceiptDocumentType.Ticket => "Ticket / Recibo",
-        _ => "Comprobante de Pago"
-    };
+    private static string FormatearTipoDocumento(ReceiptDocumentType docType) =>
+        PoliticaFinancieraGastos.FormatearTipoDocumento(docType);
 
-    private Gasto ConstruirGastoDesdeOcr()
+    private static string ResolverTipoComprobanteParaGasto(ReceiptData receipt) =>
+        PoliticaFinancieraGastos.ResolverTipoComprobanteParaGasto(receipt);
+
+    private static bool TryResolverMonedaOcr(ReceiptData receipt, out string codigoMoneda, out string simboloMoneda)
     {
-        var receipt = _ultimoReceipt ?? new ReceiptData();
+        if (!string.IsNullOrWhiteSpace(receipt.Currency))
+        {
+            return PoliticaFinancieraGastos.TryNormalizarMonedaSoportada(receipt.Currency, out codigoMoneda, out simboloMoneda);
+        }
+
+        return PoliticaFinancieraGastos.TryNormalizarMonedaSoportada(receipt.CurrencySymbol, out codigoMoneda, out simboloMoneda);
+    }
+
+    private bool TryResolverMonedaEfectiva(
+        ReceiptData receipt,
+        out string codigoMoneda,
+        out string simboloMoneda,
+        out bool seleccionadaManualmente)
+    {
+        if (_origenMonedaReceipt == OrigenMonedaScanit.SeleccionadaManualmente &&
+            !string.IsNullOrWhiteSpace(_monedaConfirmadaUsuario) &&
+            PoliticaFinancieraGastos.TryNormalizarMonedaSoportada(_monedaConfirmadaUsuario, out codigoMoneda, out simboloMoneda))
+        {
+            seleccionadaManualmente = true;
+            return true;
+        }
+
+        seleccionadaManualmente = false;
+        return TryResolverMonedaOcr(receipt, out codigoMoneda, out simboloMoneda);
+    }
+
+    private bool TryResolverImporteDesdeOcr(
+        ReceiptData receipt,
+        string? monedaEsperada,
+        out decimal monto,
+        out string mensajeError)
+    {
+        monto = 0m;
+        mensajeError = string.Empty;
+
+        string textoActual = TxtOcrMonto.Text?.Trim() ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(textoActual))
+        {
+            mensajeError = "El importe total no fue reconocido o está vacío. Ingresa un importe válido o revísalo en el formulario.";
+            return false;
+        }
+
+        // Si el usuario no editó el campo y ReceiptData ya entregó un decimal, validarlo directamente sin reconvertirlo.
+        if (_montoTextoInicialOcr is not null &&
+            string.Equals(textoActual, _montoTextoInicialOcr.Trim(), StringComparison.Ordinal) &&
+            receipt.Total.HasValue)
+        {
+            if (PoliticaFinancieraGastos.TryValidarImporteTotalDecimal(receipt.Total.Value, out mensajeError))
+            {
+                monto = receipt.Total.Value;
+                return true;
+            }
+
+            return false;
+        }
+
+        return PoliticaFinancieraGastos.TryParsearImporteOcr(textoActual, monedaEsperada, out monto, out mensajeError);
+    }
+
+    private Gasto ConstruirGastoDesdeOcr(
+        ReceiptData receipt,
+        decimal monto,
+        string moneda,
+        string simboloMoneda,
+        decimal subtotal,
+        decimal igv)
+    {
         string descripcion = TxtOcrDescripcion.Text?.Trim() ?? string.Empty;
         if (string.IsNullOrWhiteSpace(descripcion))
         {
@@ -942,36 +1068,28 @@ public partial class Scanit : ContentPage
                 : "Comprobante escaneado con Scanit";
         }
 
-        decimal monto = receipt.Total ?? 0m;
-        if (!string.IsNullOrWhiteSpace(TxtOcrMonto.Text))
-        {
-            var textoNormalizado = TxtOcrMonto.Text.Trim().Replace(',', '.');
-            if (decimal.TryParse(textoNormalizado, NumberStyles.Any, CultureInfo.InvariantCulture, out var parsed) && parsed > 0)
-            {
-                monto = parsed;
-            }
-        }
-
         var categoria = (_categorias.Count > 0 && PkOcrCategoria.SelectedIndex >= 0 && PkOcrCategoria.SelectedIndex < _categorias.Count)
             ? _categorias[PkOcrCategoria.SelectedIndex]
             : new CategoriaGasto { Id = "cat_servicios", Nombre = "Servicios y Otros" };
 
         string itemsResumen = receipt.Items.Count > 0
-            ? string.Join("; ", receipt.Items.Select(i => $"{i.Description} ({receipt.CurrencySymbol} {i.TotalPrice:N2})"))
+            ? string.Join("; ", receipt.Items.Select(i => $"{i.Description} ({simboloMoneda} {i.TotalPrice:N2})"))
             : string.Empty;
 
+        // Regla EXT-SCAN-01: conservar exclusivamente los valores financieros validados,
+        // sin inventar jamás subtotal ni IGV a partir de una tasa asumida del 18%.
         var comprobante = new Comprobante
         {
             Id = Guid.NewGuid().ToString("N"),
-            TipoComprobante = FormatearTipoDocumento(receipt.DocumentType),
+            TipoComprobante = ResolverTipoComprobanteParaGasto(receipt),
             SerieNumero = receipt.SeriesAndNumber ?? string.Empty,
             RucEmisor = receipt.EmitterTaxId ?? string.Empty,
             RazonSocialEmisor = receipt.EmitterName ?? descripcion,
             FechaEmision = DpOcrFecha.Date ?? receipt.IssueDate ?? DateTime.Today,
-            Moneda = receipt.Currency,
-            SimboloMoneda = receipt.CurrencySymbol,
-            Subtotal = receipt.Subtotal ?? Math.Round(monto / 1.18m, 2),
-            Igv = receipt.TaxAmount ?? Math.Round(monto - Math.Round(monto / 1.18m, 2), 2),
+            Moneda = moneda,
+            SimboloMoneda = simboloMoneda,
+            Subtotal = subtotal,
+            Igv = igv,
             Total = monto,
             ConfianzaOcr = receipt.OverallConfidence,
             ImagenRuta = _scanResult?.ProcessedImagePath ?? receipt.ImagePath,
@@ -982,8 +1100,8 @@ public partial class Scanit : ContentPage
         {
             Descripcion = descripcion,
             Monto = monto,
-            Moneda = receipt.Currency,
-            SimboloMoneda = receipt.CurrencySymbol,
+            Moneda = moneda,
+            SimboloMoneda = simboloMoneda,
             Fecha = DpOcrFecha.Date ?? receipt.IssueDate ?? DateTime.Now,
             CategoriaGastoId = categoria.Id,
             Categoria = categoria,
@@ -992,6 +1110,172 @@ public partial class Scanit : ContentPage
             Estado = "Pendiente",
             OrigenScanit = true
         };
+    }
+
+    private bool EsReceiptDeSesionVigente(long generacion, string? uid, long operacionId)
+    {
+        return operacionId == Volatile.Read(ref _operacionGuardadoId) &&
+               EsSesionVigente(generacion, uid) &&
+               (_ultimoReceipt is null ||
+                (_receiptGeneracionSesion == generacion &&
+                 string.Equals(_receiptUidSesion, uid, StringComparison.Ordinal)));
+    }
+
+    private async Task TransferirBorradorACrearGastoAsync(
+        ReceiptData receipt,
+        long generacion,
+        string uid,
+        long operacionId,
+        decimal montoBorrador,
+        string monedaBorrador,
+        string simboloBorrador,
+        decimal subtotalBorrador,
+        decimal igvBorrador,
+        string? monedaManualOperacion = null)
+    {
+        if (!EsReceiptDeSesionVigente(generacion, uid, operacionId) || !EsUidAutenticadoValido(uid))
+        {
+            LimpiarSiPerteneceASesionExpirada(generacion, uid);
+            return;
+        }
+
+        // D2 / PRE-B09: validar disponibilidad de Shell antes de establecer cualquier borrador en GastoServicio.
+        var shellActual = Shell.Current;
+        if (shellActual is null)
+        {
+            return;
+        }
+
+        var borrador = ConstruirGastoDesdeOcr(
+            receipt,
+            montoBorrador,
+            monedaBorrador,
+            simboloBorrador,
+            subtotalBorrador,
+            igvBorrador);
+
+        string comprobanteId = borrador.Comprobante?.Id ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(comprobanteId))
+        {
+            return;
+        }
+
+        string? monedaOcrReconocida = TryResolverMonedaOcr(receipt, out var codOcr, out _) &&
+                                      !receipt.IsFieldDoubtful(ReceiptFieldNames.Currency)
+            ? codOcr
+            : null;
+
+        string? monedaManual = !string.IsNullOrWhiteSpace(monedaManualOperacion)
+            ? monedaManualOperacion
+            : (_origenMonedaReceipt == OrigenMonedaScanit.SeleccionadaManualmente
+                ? _monedaConfirmadaUsuario
+                : null);
+
+        var contextoRevision = new ContextoRevisionOcrScanit(
+            GeneracionSesion: generacion,
+            Uid: uid,
+            ComprobanteId: comprobanteId,
+            Advertencias: receipt.ValidationWarnings.ToList(),
+            CamposDudosos: receipt.DoubtfulFields.ToList(),
+            RawOcrText: receipt.RawOcrText ?? string.Empty,
+            MonedaReconocidaPorOcr: monedaOcrReconocida,
+            MonedaSeleccionadaManualmente: monedaManual,
+            MontoOriginalOcr: receipt.Total,
+            TipoDocumentoOcr: ResolverTipoComprobanteParaGasto(receipt),
+            TipoDocumentoReconocido: receipt.DocumentType != ReceiptDocumentType.Unknown,
+            IgvExplicitoCero: receipt.TaxAmount.HasValue && receipt.TaxAmount.Value == 0m,
+            SubtotalExplicitoCero: receipt.Subtotal.HasValue && receipt.Subtotal.Value == 0m,
+            OperacionOrigenId: operacionId);
+
+        if (!ControlBorradorScanit.IntentarEstablecerBorradorSeguro(
+                _gastoServicio,
+                borrador,
+                generacion,
+                uid,
+                () => EsReceiptDeSesionVigente(generacion, uid, operacionId) && Shell.Current is not null))
+        {
+            if (!EsSesionVigente(generacion, uid))
+            {
+                LimpiarSiPerteneceASesionExpirada(generacion, uid);
+            }
+            return;
+        }
+
+        var parametrosNavegacion = new Dictionary<string, object>
+        {
+            [ContextoRevisionOcrScanit.ClaveNavegacion] = contextoRevision
+        };
+
+        try
+        {
+            if (!EsReceiptDeSesionVigente(generacion, uid, operacionId) || Shell.Current is null)
+            {
+                ControlBorradorScanit.IntentarLimpiarBorradorSiPerteneceAOperacion(
+                    _gastoServicio,
+                    borrador,
+                    generacion,
+                    uid,
+                    () => operacionId == Volatile.Read(ref _operacionGuardadoId),
+                    () => EsSesionVigente(generacion, uid));
+                return;
+            }
+
+            await Shell.Current.GoToAsync(Rutas.CrearGasto, animate: false, parametrosNavegacion);
+
+            // PRE-B11: Si la navegación fue cancelada (p. ej. OnNavigating) y no aterrizó en CrearGasto,
+            // limpiar condicionalmente solo este borrador si sigue perteneciendo a esta operación y sesión.
+            if (Shell.Current?.CurrentPage is not CrearGasto)
+            {
+                ControlBorradorScanit.IntentarLimpiarBorradorSiPerteneceAOperacion(
+                    _gastoServicio,
+                    borrador,
+                    generacion,
+                    uid,
+                    () => operacionId == Volatile.Read(ref _operacionGuardadoId),
+                    () => EsSesionVigente(generacion, uid));
+            }
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[SCANIT] Error navegando a CrearGasto: {ex.Message}");
+            // PRE-B10: Ante excepción de GoToAsync, limpiar condicionalmente solo el borrador creado por esta operación.
+            ControlBorradorScanit.IntentarLimpiarBorradorSiPerteneceAOperacion(
+                _gastoServicio,
+                borrador,
+                generacion,
+                uid,
+                () => operacionId == Volatile.Read(ref _operacionGuardadoId),
+                () => EsSesionVigente(generacion, uid));
+        }
+    }
+
+    private InstantaneaOperacionScanit CapturarInstantaneaOperacion(
+        long operacionId,
+        long generacion,
+        string uid,
+        ReceiptData receipt,
+        string monedaConfirmada,
+        bool monedaConfirmadaManualmente)
+    {
+        return new InstantaneaOperacionScanit(
+            OperacionId: operacionId,
+            GeneracionSesion: generacion,
+            Uid: uid,
+            ReceiptRef: receipt,
+            TextoMonto: TxtOcrMonto.Text?.Trim() ?? string.Empty,
+            Descripcion: TxtOcrDescripcion.Text?.Trim() ?? string.Empty,
+            Fecha: (DpOcrFecha.Date ?? receipt.IssueDate ?? DateTime.Today).Date,
+            MonedaConfirmada: monedaConfirmada,
+            MonedaConfirmadaManualmente: monedaConfirmadaManualmente,
+            RucEmisor: receipt.EmitterTaxId ?? string.Empty,
+            SerieNumero: receipt.SeriesAndNumber ?? string.Empty,
+            TipoDocumento: receipt.DocumentType);
+    }
+
+    private bool EsReceiptActualYOperacionVigente(long generacion, string? uid, long operacionId, ReceiptData receiptEsperado)
+    {
+        return EsReceiptDeSesionVigente(generacion, uid, operacionId) &&
+               (_ultimoReceipt is null || ReferenceEquals(_ultimoReceipt, receiptEsperado));
     }
 
     private async void OnGuardarGastoDirectoClicked(object? sender, EventArgs e)
@@ -1006,19 +1290,285 @@ public partial class Scanit : ContentPage
             return;
         }
 
-        var gasto = ConstruirGastoDesdeOcr();
-        if (gasto.Monto <= 0)
+        if (_ultimoReceipt is not null &&
+            (_receiptGeneracionSesion != generacion ||
+             !string.Equals(_receiptUidSesion, uid, StringComparison.Ordinal)))
         {
-            await DisplayAlertAsync("Monto requerido", "Por favor ingresa o verifica el importe total del comprobante antes de guardar.", "Aceptar");
-            TxtOcrMonto.Focus();
+            LimpiarSiPerteneceASesionExpirada(generacion, uid);
             return;
         }
 
+        var receipt = _ultimoReceipt ?? new ReceiptData();
+        long operacionId = Interlocked.Increment(ref _operacionGuardadoId);
         _procesando = true;
-        BtnGuardarGastoDirecto.Text = "Guardando en RendiGastos...";
 
         try
         {
+            var conflictosOcrQr = PoliticaFinancieraGastos.EvaluarConflictosOcrQr(
+                receipt.ValidationWarnings,
+                receipt.DoubtfulFields);
+
+            // D3 / DEF-PREVAL-02 / REG-OCR-05:
+            // Evaluar moneda exclusivamente desde el comprobante OCR y mantener cualquier confirmación manual
+            // estrictamente acotada a esta operación (nunca persistirla en campos de página antes de guardar).
+            var evalMonedaInicial = PoliticaOperacionScanit.EvaluarMonedaInicialOperacion(receipt, conflictosOcrQr);
+            string monedaNormalizada = evalMonedaInicial.MonedaOcr;
+            string simboloNormalizado = evalMonedaInicial.SimboloOcr;
+            bool monedaSeleccionadaManualmente = false;
+            ConfirmacionMonedaOperacionScanit? confirmacionMonedaLocal = null;
+
+            if (evalMonedaInicial.RequiereSeleccionUsuario)
+            {
+                string tituloMoneda = conflictosOcrQr.TieneConflictoMoneda
+                    ? "Moneda contradictoria (OCR vs QR): elige la moneda real"
+                    : "Moneda no reconocida por OCR: elige PEN o USD";
+
+                string? opcionMoneda = await DisplayActionSheetAsync(
+                    tituloMoneda,
+                    "Cancelar",
+                    null,
+                    "PEN — Soles (S/)",
+                    "USD — Dólares ($)",
+                    "Revisar en formulario");
+
+                if (!EsReceiptActualYOperacionVigente(generacion, uid, operacionId, receipt))
+                {
+                    if (!EsSesionVigente(generacion, uid))
+                    {
+                        LimpiarSiPerteneceASesionExpirada(generacion, uid);
+                    }
+                    return;
+                }
+
+                if (!PoliticaOperacionScanit.TryProcesarSeleccionMonedaOperacion(
+                        opcionMoneda,
+                        operacionId,
+                        generacion,
+                        uid!,
+                        receipt,
+                        out confirmacionMonedaLocal,
+                        out bool irAFormularioDesdeMoneda))
+                {
+                    // Cancelación limpia: no se guarda ni se persiste ninguna confirmación.
+                    return;
+                }
+
+                if (irAFormularioDesdeMoneda)
+                {
+                    bool montoOk = TryResolverImporteDesdeOcr(receipt, null, out decimal montoTransfer, out _);
+                    await TransferirBorradorACrearGastoAsync(
+                        receipt,
+                        generacion,
+                        uid!,
+                        operacionId,
+                        montoOk ? montoTransfer : 0m,
+                        string.Empty,
+                        string.Empty,
+                        receipt.Subtotal ?? 0m,
+                        receipt.TaxAmount ?? 0m,
+                        monedaManualOperacion: null);
+                    return;
+                }
+
+                monedaNormalizada = confirmacionMonedaLocal!.Value.Moneda;
+                simboloNormalizado = confirmacionMonedaLocal.Value.Simbolo;
+                monedaSeleccionadaManualmente = confirmacionMonedaLocal.Value.EsManual;
+            }
+
+            // Capturar instantánea de la operación ya con la moneda determinada para detectar cualquier mutación posterior.
+            var instantaneaOperacion = CapturarInstantaneaOperacion(
+                operacionId,
+                generacion,
+                uid!,
+                receipt,
+                monedaNormalizada,
+                monedaSeleccionadaManualmente);
+
+            // REG-OCR-07 / D4: Ninguna contradicción relevante OCR/QR (identidad, importes, tipo, fecha o candidatos incompatibles)
+            // puede guardarse directamente en 1 toque sin revisión expresa.
+            var advertenciasSinMonedaResuelta = conflictosOcrQr.AdvertenciasCriticas
+                .Where(a => !(monedaSeleccionadaManualmente && a.Contains("Contradicción de moneda", StringComparison.OrdinalIgnoreCase)))
+                .ToList();
+
+            bool tieneConflictosNoResueltos = conflictosOcrQr.TieneConflictoIdentidad ||
+                                              conflictosOcrQr.TieneConflictoImportes ||
+                                              conflictosOcrQr.TieneConflictoTipoDocumento ||
+                                              conflictosOcrQr.TieneConflictoFecha ||
+                                              advertenciasSinMonedaResuelta.Count > 0;
+
+            if (tieneConflictosNoResueltos)
+            {
+                string resumenConflictos = advertenciasSinMonedaResuelta.Count > 0
+                    ? string.Join("\n• ", advertenciasSinMonedaResuelta.Take(4))
+                    : "Se detectaron contradicciones o ambigüedades OCR/QR que requieren revisión manual.";
+
+                bool irFormulario = await DisplayAlertAsync(
+                    "Revisar contradicciones OCR / QR",
+                    $"No se permite guardar directamente sin revisar estos conflictos:\n\n• {resumenConflictos}\n\n" +
+                    "Puedes abrir el formulario para verificar los datos y confirmar antes de guardar, o cancelar conservando la captura.",
+                    "Revisar en formulario",
+                    "Cancelar");
+
+                if (!EsReceiptActualYOperacionVigente(generacion, uid, operacionId, receipt))
+                {
+                    if (!EsSesionVigente(generacion, uid))
+                    {
+                        LimpiarSiPerteneceASesionExpirada(generacion, uid);
+                    }
+                    return;
+                }
+
+                var snapTrasConflicto = CapturarInstantaneaOperacion(operacionId, generacion, uid!, receipt, monedaNormalizada, monedaSeleccionadaManualmente);
+                if (!instantaneaOperacion.CoincideCon(snapTrasConflicto))
+                {
+                    return;
+                }
+
+                if (irFormulario)
+                {
+                    bool montoOk = TryResolverImporteDesdeOcr(receipt, monedaNormalizada, out decimal montoTransfer, out _);
+                    await TransferirBorradorACrearGastoAsync(
+                        receipt,
+                        generacion,
+                        uid!,
+                        operacionId,
+                        montoOk ? montoTransfer : 0m,
+                        monedaNormalizada,
+                        simboloNormalizado,
+                        receipt.Subtotal ?? 0m,
+                        receipt.TaxAmount ?? 0m,
+                        monedaManualOperacion: monedaSeleccionadaManualmente ? monedaNormalizada : null);
+                }
+                return;
+            }
+
+            if (!TryResolverImporteDesdeOcr(receipt, monedaNormalizada, out decimal monto, out string errorMonto))
+            {
+                bool irFormulario = await DisplayAlertAsync(
+                    "Revisar importe del comprobante",
+                    $"{errorMonto}\n\nPuedes corregirlo aquí o continuar la revisión en el formulario de gasto.",
+                    "Revisar en formulario",
+                    "Volver a revisar");
+
+                if (!EsReceiptActualYOperacionVigente(generacion, uid, operacionId, receipt))
+                {
+                    if (!EsSesionVigente(generacion, uid))
+                    {
+                        LimpiarSiPerteneceASesionExpirada(generacion, uid);
+                    }
+                    return;
+                }
+
+                if (irFormulario)
+                {
+                    await TransferirBorradorACrearGastoAsync(
+                        receipt,
+                        generacion,
+                        uid!,
+                        operacionId,
+                        0m,
+                        monedaNormalizada,
+                        simboloNormalizado,
+                        receipt.Subtotal ?? 0m,
+                        receipt.TaxAmount ?? 0m,
+                        monedaManualOperacion: monedaSeleccionadaManualmente ? monedaNormalizada : null);
+                }
+                else
+                {
+                    TxtOcrMonto.Focus();
+                }
+                return;
+            }
+
+            string tipoComprobante = ResolverTipoComprobanteParaGasto(receipt);
+            bool esReciboHonorarios = PoliticaFinancieraGastos.EsReciboPorHonorarios(tipoComprobante);
+            bool tieneConceptosNoRepresentables = PoliticaFinancieraGastos.ContieneConceptosAdicionalesNoRepresentables(
+                receipt.RawOcrText,
+                receipt.ValidationWarnings);
+
+            // Solo considerar "moneda cambiada desde OCR" si OCR realmente reconoció una moneda distinta sin contradicción.
+            bool monedaCambiadaDesdeOcr = TryResolverMonedaOcr(receipt, out string monedaOcrOriginal, out _) &&
+                                          !conflictosOcrQr.TieneConflictoMoneda &&
+                                          !string.Equals(monedaOcrOriginal, monedaNormalizada, StringComparison.OrdinalIgnoreCase);
+
+            var clasificacion = PoliticaFinancieraGastos.ClasificarDesgloseFinanciero(
+                total: monto,
+                subtotalOcr: receipt.Subtotal,
+                igvOcr: receipt.TaxAmount,
+                esReciboHonorarios: esReciboHonorarios,
+                montoOriginalOcr: receipt.Total,
+                monedaCambiadaDesdeOcr: monedaCambiadaDesdeOcr,
+                tieneConceptosNoRepresentables: tieneConceptosNoRepresentables);
+
+            decimal subtotalFinal;
+            decimal igvFinal;
+
+            if (clasificacion.RequiereRevision)
+            {
+                bool guardarSoloTotal = await DisplayAlertAsync(
+                    PoliticaFinancieraGastos.TituloConfirmacionDesglose,
+                    PoliticaFinancieraGastos.MensajeConfirmacionDesglose,
+                    PoliticaFinancieraGastos.AccionGuardarSoloTotal,
+                    PoliticaFinancieraGastos.AccionVolverARevisar);
+
+                if (!EsReceiptActualYOperacionVigente(generacion, uid, operacionId, receipt))
+                {
+                    if (!EsSesionVigente(generacion, uid))
+                    {
+                        LimpiarSiPerteneceASesionExpirada(generacion, uid);
+                    }
+                    return;
+                }
+
+                if (!guardarSoloTotal)
+                {
+                    // D3 / DEF-PREVAL-02: al cancelar revisión financiera, la confirmación local de moneda se descarta al retornar.
+                    return;
+                }
+
+                subtotalFinal = 0m;
+                igvFinal = 0m;
+            }
+            else
+            {
+                subtotalFinal = clasificacion.SubtotalConservable;
+                igvFinal = clasificacion.IgvConservable;
+            }
+
+            // Sección 23: Revalidar antes de persistir que sesión, comprobante, operación y datos confirmados siguen íntegros.
+            if (!EsReceiptActualYOperacionVigente(generacion, uid, operacionId, receipt))
+            {
+                if (!EsSesionVigente(generacion, uid))
+                {
+                    LimpiarSiPerteneceASesionExpirada(generacion, uid);
+                }
+                return;
+            }
+
+            var instantaneaFinal = CapturarInstantaneaOperacion(operacionId, generacion, uid!, receipt, monedaNormalizada, monedaSeleccionadaManualmente);
+            if (!PoliticaOperacionScanit.EsOperacionConfirmadaVigente(
+                    confirmacionMonedaLocal,
+                    evalMonedaInicial.RequiereSeleccionUsuario,
+                    operacionId,
+                    generacion,
+                    uid,
+                    receipt,
+                    instantaneaOperacion,
+                    instantaneaFinal))
+            {
+                return;
+            }
+
+            var gasto = ConstruirGastoDesdeOcr(
+                receipt,
+                monto,
+                monedaNormalizada,
+                simboloNormalizado,
+                subtotalFinal,
+                igvFinal);
+
+            BtnGuardarGastoDirecto.Text = "Guardando en RendiGastos...";
+
             bool guardado = _gastoServicio is GastoServicio gastoServicioConcreto
                 ? await gastoServicioConcreto.GuardarGastoSiSesionVigenteAsync(gasto, generacion, uid)
                 : await _gastoServicio.GuardarGastoAsync(gasto);
@@ -1072,7 +1622,10 @@ public partial class Scanit : ContentPage
         }
         finally
         {
-            _procesando = false;
+            if (operacionId == Volatile.Read(ref _operacionGuardadoId))
+            {
+                _procesando = false;
+            }
             BtnGuardarGastoDirecto.Text = "💾  Guardar Gasto Ahora ⚡";
         }
     }
@@ -1089,37 +1642,86 @@ public partial class Scanit : ContentPage
             return;
         }
 
+        if (_ultimoReceipt is not null &&
+            (_receiptGeneracionSesion != generacion ||
+             !string.Equals(_receiptUidSesion, uid, StringComparison.Ordinal)))
+        {
+            LimpiarSiPerteneceASesionExpirada(generacion, uid);
+            return;
+        }
+
+        var receipt = _ultimoReceipt ?? new ReceiptData();
+        long operacionId = Interlocked.Increment(ref _operacionGuardadoId);
         _procesando = true;
         try
         {
-            var borrador = ConstruirGastoDesdeOcr();
-            if (_gastoServicio is GastoServicio gastoServicioConcreto)
+            bool monedaValida = TryResolverMonedaEfectiva(receipt, out string monedaNorm, out string simboloNorm, out _);
+            string monedaBorrador = monedaValida ? monedaNorm : (receipt.Currency ?? string.Empty);
+            string simboloBorrador = monedaValida ? simboloNorm : (receipt.CurrencySymbol ?? string.Empty);
+
+            bool montoValido = TryResolverImporteDesdeOcr(
+                receipt,
+                monedaValida ? monedaNorm : null,
+                out decimal montoBorrador,
+                out _);
+
+            decimal subtotalBorrador = receipt.Subtotal ?? 0m;
+            decimal igvBorrador = receipt.TaxAmount ?? 0m;
+            var snapTransferencia = CapturarInstantaneaOperacion(operacionId, generacion, uid!, receipt, monedaBorrador, false);
+
+            // Si el usuario editó TxtOcrMonto a un valor diferente al total OCR sobre un desglose parcial,
+            // evitar que CrearGasto tome el total editado como si fuese el total original OCR del componente parcial.
+            bool esDesgloseParcial = (subtotalBorrador > 0m) ^ (igvBorrador > 0m);
+            if (montoValido &&
+                receipt.Total.HasValue &&
+                montoBorrador != receipt.Total.Value &&
+                esDesgloseParcial)
             {
-                if (!gastoServicioConcreto.TryEstablecerBorradorScanit(borrador, generacion, uid))
+                bool guardarSoloTotal = await DisplayAlertAsync(
+                    PoliticaFinancieraGastos.TituloConfirmacionDesglose,
+                    PoliticaFinancieraGastos.MensajeConfirmacionDesglose,
+                    PoliticaFinancieraGastos.AccionGuardarSoloTotal,
+                    PoliticaFinancieraGastos.AccionVolverARevisar);
+
+                if (!EsReceiptActualYOperacionVigente(generacion, uid, operacionId, receipt))
                 {
-                    LimpiarSiPerteneceASesionExpirada(generacion, uid);
-                    return;
-                }
-            }
-            else
-            {
-                if (!EsSesionVigente(generacion, uid))
-                {
-                    LimpiarSiPerteneceASesionExpirada(generacion, uid);
+                    if (!EsSesionVigente(generacion, uid))
+                    {
+                        LimpiarSiPerteneceASesionExpirada(generacion, uid);
+                    }
                     return;
                 }
 
-                _gastoServicio.BorradorScanit = borrador;
+                if (!snapTransferencia.CoincideCon(CapturarInstantaneaOperacion(operacionId, generacion, uid!, receipt, monedaBorrador, false)))
+                {
+                    return;
+                }
+
+                if (!guardarSoloTotal)
+                    return;
+
+                subtotalBorrador = 0m;
+                igvBorrador = 0m;
             }
 
-            if (EsSesionVigente(generacion, uid) && Shell.Current is not null)
-            {
-                await Shell.Current.GoToAsync(Rutas.CrearGasto, animate: false);
-            }
+            await TransferirBorradorACrearGastoAsync(
+                receipt,
+                generacion,
+                uid!,
+                operacionId,
+                montoValido ? montoBorrador : 0m,
+                monedaBorrador,
+                simboloBorrador,
+                subtotalBorrador,
+                igvBorrador,
+                monedaManualOperacion: null);
         }
         finally
         {
-            _procesando = false;
+            if (operacionId == Volatile.Read(ref _operacionGuardadoId))
+            {
+                _procesando = false;
+            }
         }
     }
 
@@ -1207,6 +1809,11 @@ public partial class Scanit : ContentPage
     {
         _scanResult = null;
         _ultimoReceipt = null;
+        _receiptGeneracionSesion = 0;
+        _receiptUidSesion = null;
+        _montoTextoInicialOcr = null;
+        _origenMonedaReceipt = OrigenMonedaScanit.Desconocida;
+        _monedaConfirmadaUsuario = null;
         ImgVistaPrevia.Source = null;
         LblInfoImagen.Text = string.Empty;
         TxtOcrDescripcion.Text = string.Empty;
@@ -1243,5 +1850,227 @@ public partial class Scanit : ContentPage
     {
         LblError.Text = mensaje;
         MostrarPanel("error");
+    }
+}
+
+internal static class ControlBorradorScanit
+{
+    // Serializa las operaciones de transferencia y limpieza condicional originadas en Scanit.
+    // No almacena ningún dato de usuario, sesión ni OCR.
+    private static readonly object TransferSync = new();
+
+    internal static bool IntentarEstablecerBorradorSeguro(
+        IGastoServicio gastoServicio,
+        Gasto borrador,
+        long generacionEsperada,
+        string uidEsperado,
+        Func<bool> precondicionVigente)
+    {
+        if (gastoServicio is null || borrador is null || string.IsNullOrWhiteSpace(borrador.Comprobante?.Id))
+            return false;
+
+        lock (TransferSync)
+        {
+            if (!precondicionVigente())
+                return false;
+
+            if (gastoServicio is GastoServicio concreto)
+            {
+                return concreto.TryEstablecerBorradorScanit(borrador, generacionEsperada, uidEsperado);
+            }
+
+            gastoServicio.BorradorScanit = borrador;
+            return true;
+        }
+    }
+
+    internal static bool IntentarLimpiarBorradorSiPerteneceAOperacion(
+        IGastoServicio gastoServicio,
+        Gasto borradorEsperado,
+        long generacionEsperada,
+        string uidEsperado,
+        Func<bool> operacionSigueVigente,
+        Func<bool> sesionSigueVigente)
+    {
+        if (gastoServicio is null || borradorEsperado is null)
+            return false;
+
+        string? comprobanteIdEsperado = borradorEsperado.Comprobante?.Id;
+        if (string.IsNullOrWhiteSpace(comprobanteIdEsperado))
+            return false;
+
+        lock (TransferSync)
+        {
+            if (!operacionSigueVigente() || !sesionSigueVigente())
+                return false;
+
+            // Inspeccionar sin consumir jamás el borrador (Sección 18).
+            var actual = gastoServicio.BorradorScanit;
+            if (actual is null ||
+                !ReferenceEquals(actual, borradorEsperado) ||
+                !string.Equals(actual.Comprobante?.Id, comprobanteIdEsperado, StringComparison.Ordinal))
+            {
+                return false;
+            }
+
+            if (gastoServicio is GastoServicio concreto)
+            {
+                return concreto.TryEstablecerBorradorScanit(null, generacionEsperada, uidEsperado);
+            }
+
+            gastoServicio.BorradorScanit = null;
+            return true;
+        }
+    }
+}
+
+internal readonly record struct EvaluacionMonedaInicialScanit(
+    bool RequiereSeleccionUsuario,
+    string MonedaOcr,
+    string SimboloOcr);
+
+internal readonly record struct ConfirmacionMonedaOperacionScanit(
+    long OperacionId,
+    long GeneracionSesion,
+    string Uid,
+    ReceiptData ReceiptRef,
+    string Moneda,
+    string Simbolo,
+    bool EsManual);
+
+internal readonly record struct InstantaneaOperacionScanit(
+    long OperacionId,
+    long GeneracionSesion,
+    string Uid,
+    ReceiptData ReceiptRef,
+    string TextoMonto,
+    string Descripcion,
+    DateTime Fecha,
+    string MonedaConfirmada,
+    bool MonedaConfirmadaManualmente,
+    string RucEmisor,
+    string SerieNumero,
+    ReceiptDocumentType TipoDocumento)
+{
+    internal bool CoincideCon(InstantaneaOperacionScanit otra)
+    {
+        return OperacionId == otra.OperacionId &&
+               GeneracionSesion == otra.GeneracionSesion &&
+               string.Equals(Uid, otra.Uid, StringComparison.Ordinal) &&
+               ReferenceEquals(ReceiptRef, otra.ReceiptRef) &&
+               string.Equals(TextoMonto, otra.TextoMonto, StringComparison.Ordinal) &&
+               string.Equals(Descripcion, otra.Descripcion, StringComparison.Ordinal) &&
+               Fecha.Date == otra.Fecha.Date &&
+               string.Equals(MonedaConfirmada, otra.MonedaConfirmada, StringComparison.OrdinalIgnoreCase) &&
+               MonedaConfirmadaManualmente == otra.MonedaConfirmadaManualmente &&
+               string.Equals(RucEmisor, otra.RucEmisor, StringComparison.Ordinal) &&
+               string.Equals(SerieNumero, otra.SerieNumero, StringComparison.Ordinal) &&
+               TipoDocumento == otra.TipoDocumento;
+    }
+}
+
+internal static class PoliticaOperacionScanit
+{
+    internal static EvaluacionMonedaInicialScanit EvaluarMonedaInicialOperacion(
+        ReceiptData receipt,
+        ResultadoConflictosOcrQr conflictosOcrQr)
+    {
+        if (receipt is null)
+        {
+            return new EvaluacionMonedaInicialScanit(true, string.Empty, string.Empty);
+        }
+
+        string monedaOcr = string.Empty;
+        string simboloOcr = string.Empty;
+        bool tieneMonedaOcr = !string.IsNullOrWhiteSpace(receipt.Currency)
+            ? PoliticaFinancieraGastos.TryNormalizarMonedaSoportada(receipt.Currency, out monedaOcr, out simboloOcr)
+            : PoliticaFinancieraGastos.TryNormalizarMonedaSoportada(receipt.CurrencySymbol, out monedaOcr, out simboloOcr);
+
+        bool monedaDudosaOContradictoria = conflictosOcrQr.TieneConflictoMoneda ||
+                                           receipt.IsFieldDoubtful(ReceiptFieldNames.Currency);
+
+        if (!tieneMonedaOcr || monedaDudosaOContradictoria)
+        {
+            return new EvaluacionMonedaInicialScanit(true, string.Empty, string.Empty);
+        }
+
+        return new EvaluacionMonedaInicialScanit(false, monedaOcr, simboloOcr);
+    }
+
+    internal static bool TryProcesarSeleccionMonedaOperacion(
+        string? opcionActionSheet,
+        long operacionId,
+        long generacionSesion,
+        string uid,
+        ReceiptData receipt,
+        out ConfirmacionMonedaOperacionScanit? confirmacion,
+        out bool irAFormulario)
+    {
+        confirmacion = null;
+        irAFormulario = false;
+
+        if (string.IsNullOrWhiteSpace(opcionActionSheet) ||
+            string.Equals(opcionActionSheet, "Cancelar", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        if (string.Equals(opcionActionSheet, "Revisar en formulario", StringComparison.Ordinal))
+        {
+            irAFormulario = true;
+            return true;
+        }
+
+        if (opcionActionSheet.StartsWith("PEN", StringComparison.OrdinalIgnoreCase))
+        {
+            confirmacion = new ConfirmacionMonedaOperacionScanit(
+                operacionId, generacionSesion, uid, receipt, "PEN", "S/", EsManual: true);
+            return true;
+        }
+
+        if (opcionActionSheet.StartsWith("USD", StringComparison.OrdinalIgnoreCase))
+        {
+            confirmacion = new ConfirmacionMonedaOperacionScanit(
+                operacionId, generacionSesion, uid, receipt, "USD", "$", EsManual: true);
+            return true;
+        }
+
+        return false;
+    }
+
+    internal static bool EsOperacionConfirmadaVigente(
+        ConfirmacionMonedaOperacionScanit? confirmacionMoneda,
+        bool requirioSeleccionUsuario,
+        long operacionActualId,
+        long generacionActual,
+        string? uidActual,
+        ReceiptData? receiptActual,
+        InstantaneaOperacionScanit snapInicial,
+        InstantaneaOperacionScanit snapFinal)
+    {
+        if (string.IsNullOrWhiteSpace(uidActual) ||
+            string.Equals(uidActual, "usuario_local", StringComparison.OrdinalIgnoreCase) ||
+            receiptActual is null)
+        {
+            return false;
+        }
+
+        if (requirioSeleccionUsuario)
+        {
+            if (!confirmacionMoneda.HasValue)
+                return false;
+
+            var conf = confirmacionMoneda.Value;
+            if (conf.OperacionId != operacionActualId ||
+                conf.GeneracionSesion != generacionActual ||
+                !string.Equals(conf.Uid, uidActual, StringComparison.Ordinal) ||
+                !ReferenceEquals(conf.ReceiptRef, receiptActual) ||
+                !PoliticaFinancieraGastos.TryNormalizarMonedaSoportada(conf.Moneda, out _, out _))
+            {
+                return false;
+            }
+        }
+
+        return snapInicial.CoincideCon(snapFinal);
     }
 }
