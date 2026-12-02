@@ -397,9 +397,9 @@ public partial class Login : ContentPage
 
             if (_autenticacionServicio is AutenticacionServicio authConcreto)
             {
-                Debug.WriteLine($"[ACC-TRACE] LOGIN_AUTH_START op={operacionId}");
+                AlmacenSeguroSincronizacion.TrazarAuthSegura($"[ACC-TRACE] LOGIN_AUTH_START op={operacionId}");
                 var resultado = await authConcreto.IniciarSesionConDetalleAsync(usuario, clave, ctsLocal.Token);
-                Debug.WriteLine($"[ACC-TRACE] LOGIN_AUTH_RESULT op={operacionId} ok={resultado.Usuario is not null} reason={resultado.MotivoFallo} offline={resultado.EsSesionOffline} gen={resultado.GeneracionSesion} ms={swAcceso.ElapsedMilliseconds}");
+                AlmacenSeguroSincronizacion.TrazarAuthSegura($"[ACC-TRACE] LOGIN_AUTH_RESULT op={operacionId} ok={resultado.Usuario is not null} reason={resultado.MotivoFallo} offline={resultado.EsSesionOffline} gen={resultado.GeneracionSesion} ms={swAcceso.ElapsedMilliseconds}");
 
                 if (!EsOperacionVigente(operacionId))
                 {

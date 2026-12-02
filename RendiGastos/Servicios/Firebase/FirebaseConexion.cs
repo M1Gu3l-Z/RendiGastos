@@ -46,7 +46,7 @@ public sealed record ResultadoSignInFirebase(
 
 public class FirebaseConexion : IDisposable
 {
-    public static readonly TimeSpan TimeoutSignInPorDefecto = TimeSpan.FromSeconds(10);
+    public static readonly TimeSpan TimeoutSignInPorDefecto = TimeSpan.FromSeconds(5);
 
     private readonly HttpClient _httpClient;
     private readonly string _claveApi;
@@ -57,7 +57,31 @@ public class FirebaseConexion : IDisposable
     public FirebaseConexion(HttpClient? httpClient = null)
     {
         _claveApi = Configuracion.FirebaseConfig.ClaveApi;
-        _httpClient = httpClient ?? new HttpClient();
+        _httpClient = httpClient ?? CrearHttpClientPorDefecto();
+    }
+
+    private static HttpClient CrearHttpClientPorDefecto()
+    {
+#if ANDROID
+        var handler = new Xamarin.Android.Net.AndroidMessageHandler
+        {
+            ConnectTimeout = TimeSpan.FromSeconds(8),
+            ReadTimeout = TimeSpan.FromSeconds(15)
+        };
+        return new HttpClient(handler)
+        {
+            Timeout = TimeSpan.FromSeconds(20)
+        };
+#else
+        var handler = new SocketsHttpHandler
+        {
+            ConnectTimeout = TimeoutSignInPorDefecto
+        };
+        return new HttpClient(handler)
+        {
+            Timeout = TimeSpan.FromSeconds(20)
+        };
+#endif
     }
 
     public string? NombreActual { get; private set; }
@@ -92,77 +116,130 @@ public class FirebaseConexion : IDisposable
         using var timeoutCts = new CancellationTokenSource(timeoutEfectivo);
         using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutCts.Token);
 
+        var payload = new { email = correo, password = contrasena, returnSecureToken = true };
+        var json = JsonSerializer.Serialize(payload);
+        var content = new StringContent(json, Encoding.UTF8, "application/json");
+        var request = new HttpRequestMessage(
+            HttpMethod.Post,
+            $"https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key={_claveApi}")
+        {
+            Content = content
+        };
+        bool delegarLimpiezaRequest = false;
+
         try
         {
-            var payload = new { email = correo, password = contrasena, returnSecureToken = true };
-            var json = JsonSerializer.Serialize(payload);
-            using var content = new StringContent(json, Encoding.UTF8, "application/json");
-            using var request = new HttpRequestMessage(
-                HttpMethod.Post,
-                $"https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key={_claveApi}")
-            {
-                Content = content
-            };
-
-            using var response = await _httpClient.SendAsync(request, linkedCts.Token).ConfigureAwait(false);
-            var statusCode = (int)response.StatusCode;
-            var fechaServidorUtc = response.Headers.Date?.UtcDateTime;
-            var responseBody = await response.Content.ReadAsStringAsync(linkedCts.Token).ConfigureAwait(false);
-
-            if (!response.IsSuccessStatusCode)
-            {
-                return ClasificarErrorHttpSignIn(statusCode, responseBody, fechaServidorUtc);
-            }
-
-            string? displayName;
-            string localId;
-            string idToken;
-            string refreshToken;
-            int expiresIn;
-
+            var sendTask = _httpClient.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, linkedCts.Token);
+            HttpResponseMessage response;
             try
             {
-                using var doc = JsonDocument.Parse(responseBody);
-                if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                response = await sendTask.WaitAsync(linkedCts.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!sendTask.IsCompleted)
+            {
+                delegarLimpiezaRequest = true;
+                _ = sendTask.ContinueWith(
+                    t =>
+                    {
+                        try
+                        {
+                            if (t.IsCompletedSuccessfully)
+                                t.Result.Dispose();
+                            else
+                                _ = t.Exception;
+                        }
+                        catch
+                        {
+                            // Ignorar errores de limpieza tardía
+                        }
+                        finally
+                        {
+                            request.Dispose();
+                            content.Dispose();
+                        }
+                    },
+                    CancellationToken.None,
+                    TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+                throw;
+            }
+
+            using (response)
+            {
+                var statusCode = (int)response.StatusCode;
+                var fechaServidorUtc = response.Headers.Date?.UtcDateTime;
+
+                var readTask = response.Content.ReadAsStringAsync(linkedCts.Token);
+                string responseBody;
+                try
                 {
-                    return new ResultadoSignInFirebase(
-                        false, TipoErrorFirebase.RespuestaRemotaInvalida, statusCode, null,
-                        null, null, null, 0, null, fechaServidorUtc, "Respuesta invalida de Firebase.");
+                    responseBody = await readTask.WaitAsync(linkedCts.Token).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException) when (!readTask.IsCompleted)
+                {
+                    _ = readTask.ContinueWith(
+                        t => { _ = t.Exception; },
+                        CancellationToken.None,
+                        TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                        TaskScheduler.Default);
+                    throw;
                 }
 
-                displayName = LeerCadena(doc.RootElement, "displayName");
-                localId = LeerCadena(doc.RootElement, "localId");
-                idToken = LeerCadena(doc.RootElement, "idToken");
-                refreshToken = LeerCadena(doc.RootElement, "refreshToken");
-                expiresIn = LeerEntero(doc.RootElement, "expiresIn", 3600);
-            }
-            catch (JsonException)
-            {
-                System.Diagnostics.Debug.WriteLine("[FIREBASE] SignIn HTTP 200 con JSON malformado o respuesta no esperada.");
+                if (!response.IsSuccessStatusCode)
+                {
+                    return ClasificarErrorHttpSignIn(statusCode, responseBody, fechaServidorUtc);
+                }
+
+                string? displayName;
+                string localId;
+                string idToken;
+                string refreshToken;
+                int expiresIn;
+
+                try
+                {
+                    using var doc = JsonDocument.Parse(responseBody);
+                    if (doc.RootElement.ValueKind != JsonValueKind.Object)
+                    {
+                        return new ResultadoSignInFirebase(
+                            false, TipoErrorFirebase.RespuestaRemotaInvalida, statusCode, null,
+                            null, null, null, 0, null, fechaServidorUtc, "Respuesta invalida de Firebase.");
+                    }
+
+                    displayName = LeerCadena(doc.RootElement, "displayName");
+                    localId = LeerCadena(doc.RootElement, "localId");
+                    idToken = LeerCadena(doc.RootElement, "idToken");
+                    refreshToken = LeerCadena(doc.RootElement, "refreshToken");
+                    expiresIn = LeerEntero(doc.RootElement, "expiresIn", 3600);
+                }
+                catch (JsonException)
+                {
+                    System.Diagnostics.Debug.WriteLine("[FIREBASE] SignIn HTTP 200 con JSON malformado o respuesta no esperada.");
+                    return new ResultadoSignInFirebase(
+                        false, TipoErrorFirebase.RespuestaRemotaInvalida, statusCode, null,
+                        null, null, null, 0, null, fechaServidorUtc, "Respuesta incompleta de Firebase");
+                }
+
+                if (string.IsNullOrWhiteSpace(localId) || string.IsNullOrWhiteSpace(idToken))
+                {
+                    System.Diagnostics.Debug.WriteLine("[FIREBASE] SignIn OK HTTP, pero la respuesta no contiene localId/idToken");
+                    return new ResultadoSignInFirebase(
+                        false, TipoErrorFirebase.RespuestaRemotaInvalida, statusCode, null,
+                        null, null, null, 0, null, fechaServidorUtc, "Respuesta incompleta de Firebase");
+                }
+
+                NombreActual = displayName;
+                _localId = localId;
+                _idToken = idToken;
+                _refreshToken = refreshToken;
+
+                System.Diagnostics.Debug.WriteLine($"[FIREBASE] SignIn OK - expira en: {expiresIn}s, hasServerDate={fechaServidorUtc.HasValue}");
                 return new ResultadoSignInFirebase(
-                    false, TipoErrorFirebase.RespuestaRemotaInvalida, statusCode, null,
-                    null, null, null, 0, null, fechaServidorUtc, "Respuesta incompleta de Firebase");
+                    true, TipoErrorFirebase.Ninguno, statusCode, null,
+                    localId, idToken, refreshToken, expiresIn, displayName, fechaServidorUtc, "OK");
             }
-
-            if (string.IsNullOrWhiteSpace(localId) || string.IsNullOrWhiteSpace(idToken))
-            {
-                System.Diagnostics.Debug.WriteLine("[FIREBASE] SignIn OK HTTP, pero la respuesta no contiene localId/idToken");
-                return new ResultadoSignInFirebase(
-                    false, TipoErrorFirebase.RespuestaRemotaInvalida, statusCode, null,
-                    null, null, null, 0, null, fechaServidorUtc, "Respuesta incompleta de Firebase");
-            }
-
-            NombreActual = displayName;
-            _localId = localId;
-            _idToken = idToken;
-            _refreshToken = refreshToken;
-
-            System.Diagnostics.Debug.WriteLine($"[FIREBASE] SignIn OK - expira en: {expiresIn}s, hasServerDate={fechaServidorUtc.HasValue}");
-            return new ResultadoSignInFirebase(
-                true, TipoErrorFirebase.Ninguno, statusCode, null,
-                localId, idToken, refreshToken, expiresIn, displayName, fechaServidorUtc, "OK");
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException ex)
         {
             if (cancellationToken.IsCancellationRequested)
             {
@@ -178,6 +255,29 @@ public class FirebaseConexion : IDisposable
                 return new ResultadoSignInFirebase(
                     false, TipoErrorFirebase.Timeout, null, null,
                     null, null, null, 0, null, null, "Error de conexion");
+            }
+
+            if (ex.InnerException is not null)
+            {
+                var tipoInterno = ClasificarExcepcionTransporte(ex.InnerException);
+                if (tipoInterno == TipoErrorFirebase.ErrorTls)
+                {
+                    System.Diagnostics.Debug.WriteLine("[FIREBASE] SignIn cancelado con causa TLS (sin fallback offline).");
+                    return new ResultadoSignInFirebase(
+                        false, TipoErrorFirebase.ErrorTls, null, null,
+                        null, null, null, 0, null, null, "Error de conexion segura.");
+                }
+
+                if (tipoInterno is TipoErrorFirebase.Timeout
+                    or TipoErrorFirebase.FalloDns
+                    or TipoErrorFirebase.SinInternet
+                    or TipoErrorFirebase.ServicioTemporalmenteInaccesible)
+                {
+                    System.Diagnostics.Debug.WriteLine($"[FIREBASE] SignIn OperationCanceledException con causa transporte ({tipoInterno}).");
+                    return new ResultadoSignInFirebase(
+                        false, tipoInterno, null, null,
+                        null, null, null, 0, null, null, ObtenerMensajePorTipoErrorTransporte(tipoInterno));
+                }
             }
 
             System.Diagnostics.Debug.WriteLine("[FIREBASE] SignIn cancelado de forma inesperada.");
@@ -216,6 +316,14 @@ public class FirebaseConexion : IDisposable
             return new ResultadoSignInFirebase(
                 false, tipo, null, null,
                 null, null, null, 0, null, null, mensaje);
+        }
+        finally
+        {
+            if (!delegarLimpiezaRequest)
+            {
+                request.Dispose();
+                content.Dispose();
+            }
         }
     }
 
@@ -300,31 +408,101 @@ public class FirebaseConexion : IDisposable
         };
     }
 
+    private static IEnumerable<Exception> RecorrerCadenaExcepciones(Exception raiz)
+    {
+        var visitadas = new HashSet<Exception>(ReferenceEqualityComparer.Instance);
+        var cola = new Queue<Exception>();
+        if (visitadas.Add(raiz))
+            cola.Enqueue(raiz);
+
+        while (cola.Count > 0)
+        {
+            var actual = cola.Dequeue();
+            yield return actual;
+
+            if (actual.InnerException is not null && visitadas.Add(actual.InnerException))
+                cola.Enqueue(actual.InnerException);
+
+            if (actual is AggregateException agg)
+            {
+                foreach (var hija in agg.InnerExceptions)
+                {
+                    if (hija is not null && visitadas.Add(hija))
+                        cola.Enqueue(hija);
+                }
+            }
+
+#if ANDROID
+            if (actual is Java.Lang.Throwable javaThrowable &&
+                javaThrowable.Cause is Exception causaJava &&
+                visitadas.Add(causaJava))
+            {
+                cola.Enqueue(causaJava);
+            }
+#else
+            var propCause = actual.GetType().GetProperty("Cause");
+            if (propCause is not null && propCause.GetIndexParameters().Length == 0)
+            {
+                try
+                {
+                    if (propCause.GetValue(actual) is Exception causa && visitadas.Add(causa))
+                        cola.Enqueue(causa);
+                }
+                catch
+                {
+                    // Ignorar si la propiedad Cause no es legible
+                }
+            }
+#endif
+        }
+    }
+
     private static TipoErrorFirebase ClasificarExcepcionTransporte(Exception ex)
     {
-        if (ContieneExcepcionTls(ex) ||
-            (ex is HttpRequestException hreTls && hreTls.HttpRequestError == HttpRequestError.SecureConnectionError))
+        if (ContieneExcepcionTls(ex))
         {
             return TipoErrorFirebase.ErrorTls;
         }
 
-        if (ex is HttpRequestException hreDns && hreDns.HttpRequestError == HttpRequestError.NameResolutionError)
+        foreach (var actual in RecorrerCadenaExcepciones(ex))
         {
-            return TipoErrorFirebase.FalloDns;
-        }
+            if (actual is HttpRequestException hre)
+            {
+                if (hre.HttpRequestError == HttpRequestError.SecureConnectionError)
+                    return TipoErrorFirebase.ErrorTls;
 
-        for (Exception? actual = ex; actual is not null; actual = actual.InnerException)
-        {
+                if (hre.HttpRequestError == HttpRequestError.NameResolutionError)
+                    return TipoErrorFirebase.FalloDns;
+            }
+
             if (actual is SocketException sockEx)
             {
-                return sockEx.SocketErrorCode switch
+                var tipoSock = sockEx.SocketErrorCode switch
                 {
-                    SocketError.HostNotFound or SocketError.NoData or SocketError.TryAgain => TipoErrorFirebase.FalloDns,
-                    SocketError.NetworkUnreachable or SocketError.HostUnreachable or SocketError.NetworkDown or SocketError.ConnectionAborted or SocketError.ConnectionReset => TipoErrorFirebase.SinInternet,
+                    SocketError.HostNotFound or
+                    SocketError.NoData or
+                    SocketError.TryAgain or
+                    SocketError.NoRecovery => TipoErrorFirebase.FalloDns,
+                    SocketError.NetworkUnreachable or
+                    SocketError.HostUnreachable or
+                    SocketError.NetworkDown or
+                    SocketError.NetworkReset or
+                    SocketError.HostDown or
+                    SocketError.AddressNotAvailable or
+                    SocketError.NotConnected or
+                    SocketError.Shutdown or
+                    SocketError.SystemNotReady or
+                    SocketError.ConnectionAborted or
+                    SocketError.ConnectionReset => TipoErrorFirebase.SinInternet,
                     SocketError.TimedOut => TipoErrorFirebase.Timeout,
                     SocketError.ConnectionRefused => TipoErrorFirebase.ServicioTemporalmenteInaccesible,
                     _ => TipoErrorFirebase.ErrorDesconocido
                 };
+
+                if (tipoSock != TipoErrorFirebase.ErrorDesconocido)
+                {
+                    return tipoSock;
+                }
             }
 
             if (actual is TimeoutException)
@@ -350,7 +528,8 @@ public class FirebaseConexion : IDisposable
             }
 
             // En .NET for Android (AndroidMessageHandler con BoundExceptionType=Java por defecto),
-            // Java.Net.*, Java.IO.InterruptedIOException y Android.Systems.* pueden lanzarse directamente sin envolver en HttpRequestException.
+            // Java.Net.*, Java.IO.InterruptedIOException y Android.Systems.* pueden lanzarse directamente
+            // o venir en Throwable.Cause sin envolver en HttpRequestException.
             var nombreTipo = actual.GetType().FullName ?? string.Empty;
             if (nombreTipo.Contains("UnknownHostException", StringComparison.OrdinalIgnoreCase) ||
                 nombreTipo.Contains("GaiException", StringComparison.OrdinalIgnoreCase))
@@ -367,6 +546,7 @@ public class FirebaseConexion : IDisposable
             if (nombreTipo.Contains("ConnectException", StringComparison.OrdinalIgnoreCase) ||
                 nombreTipo.Contains("NoRouteToHostException", StringComparison.OrdinalIgnoreCase) ||
                 nombreTipo.Contains("PortUnreachableException", StringComparison.OrdinalIgnoreCase) ||
+                nombreTipo.Contains("BindException", StringComparison.OrdinalIgnoreCase) ||
                 nombreTipo.EndsWith("Java.Net.SocketException", StringComparison.OrdinalIgnoreCase) ||
                 nombreTipo.EndsWith("Android.Systems.ErrnoException", StringComparison.OrdinalIgnoreCase))
             {
@@ -374,18 +554,21 @@ public class FirebaseConexion : IDisposable
             }
         }
 
-        if (ex is HttpRequestException hre)
+        foreach (var actual in RecorrerCadenaExcepciones(ex))
         {
-            if (hre.HttpRequestError == HttpRequestError.ConnectionError)
+            if (actual is HttpRequestException hre)
             {
-                return TipoErrorFirebase.SinInternet;
-            }
+                if (hre.HttpRequestError is HttpRequestError.ConnectionError or HttpRequestError.ProxyTunnelError)
+                {
+                    return TipoErrorFirebase.SinInternet;
+                }
 
-            if (hre.HttpRequestError == HttpRequestError.InvalidResponse ||
-                hre.HttpRequestError == HttpRequestError.ResponseEnded ||
-                hre.HttpRequestError == HttpRequestError.HttpProtocolError)
-            {
-                return TipoErrorFirebase.RespuestaRemotaInvalida;
+                if (hre.HttpRequestError == HttpRequestError.InvalidResponse ||
+                    hre.HttpRequestError == HttpRequestError.ResponseEnded ||
+                    hre.HttpRequestError == HttpRequestError.HttpProtocolError)
+                {
+                    return TipoErrorFirebase.RespuestaRemotaInvalida;
+                }
             }
         }
 
@@ -394,9 +577,13 @@ public class FirebaseConexion : IDisposable
 
     private static bool ContieneExcepcionTls(Exception ex)
     {
-        for (Exception? actual = ex; actual is not null; actual = actual.InnerException)
+        foreach (var actual in RecorrerCadenaExcepciones(ex))
         {
             if (actual is AuthenticationException)
+                return true;
+
+            if (actual is HttpRequestException hreTls &&
+                hreTls.HttpRequestError == HttpRequestError.SecureConnectionError)
                 return true;
 
             if (actual is WebException webEx &&

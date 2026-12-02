@@ -42,6 +42,7 @@ public sealed record ResultadoInicioSesion(
 public class AutenticacionServicio : IAutenticacionServicio
 {
     public const int MaxDiasOffline = 30;
+    public static readonly TimeSpan TimeoutSignInRedLimitada = TimeSpan.FromSeconds(3);
 
     private readonly FirebaseConexion _firebase;
     private readonly bool _usaFirebaseInyectado;
@@ -307,7 +308,7 @@ public class AutenticacionServicio : IAutenticacionServicio
         long generacionANotificar = 0;
         EstadoSesionLocal estadoPrevio;
         var accesoRedInicial = ObtenerEstadoConectividadSeguro();
-        Debug.WriteLine($"[ACC-TRACE] op={opId} AUTH_START net={accesoRedInicial} state={EstadoSesion} gen={GeneracionSesion}");
+        AlmacenSeguroSincronizacion.TrazarAuthSegura($"[ACC-TRACE] op={opId} AUTH_START net={accesoRedInicial} state={EstadoSesion} gen={GeneracionSesion}");
 
         await _edicionCuenta.WaitAsync(cancellationToken);
         try
@@ -326,27 +327,33 @@ public class AutenticacionServicio : IAutenticacionServicio
             // íntegramente todas las restricciones de seguridad (auth_sesion_invalidada, HMAC, 30d, bloqueo, PBKDF2).
             if (EsSinConectividadConfirmada())
             {
-                Debug.WriteLine($"[OFF-AUTH] op={opId} OFF_AUTH_NO_NETWORK net=None");
-                Debug.WriteLine($"[OFF-AUTH] op={opId} OFF_AUTH_FALLBACK_SELECTED");
+                AlmacenSeguroSincronizacion.TrazarAuthSegura($"[OFF-AUTH] op={opId} OFF_AUTH_NO_NETWORK net=None");
+                AlmacenSeguroSincronizacion.TrazarAuthSegura($"[OFF-AUTH] op={opId} OFF_AUTH_FALLBACK_SELECTED");
                 var (resultadoSinRed, genSinRed) = await IntentarInicioSesionOfflineInternoAsync(
                     correo,
                     contrasena,
                     estadoPrevio,
                     cancellationToken);
                 generacionANotificar = genSinRed;
-                Debug.WriteLine($"[ACC-TRACE] op={opId} AUTH_DONE mode=offline ok={resultadoSinRed.Usuario is not null} reason={resultadoSinRed.MotivoFallo} gen={resultadoSinRed.GeneracionSesion} ms={swOp.ElapsedMilliseconds}");
+                AlmacenSeguroSincronizacion.TrazarAuthSegura($"[ACC-TRACE] op={opId} AUTH_DONE mode=offline ok={resultadoSinRed.Usuario is not null} reason={resultadoSinRed.MotivoFallo} gen={resultadoSinRed.GeneracionSesion} ms={swOp.ElapsedMilliseconds}");
                 return resultadoSinRed;
             }
 
             bool sinRedAntes = EsRedSinAccesoInternet();
+            bool redAparentementeLimitada = accesoRedInicial is NetworkAccess.Local or NetworkAccess.ConstrainedInternet;
+            TimeSpan timeoutOnline = redAparentementeLimitada
+                ? TimeoutSignInRedLimitada
+                : FirebaseConexion.TimeoutSignInPorDefecto;
 
             // Solapar la derivación PBKDF2-HMAC-SHA256 (600,000 iteraciones, obligatoria por DO-04)
-            // con la latencia de red de Firebase: la derivación usa un salt CSPRNG nuevo y se vincula
-            // a uid/correo/K_device únicamente después de confirmar 200 OK; si el login falla o se
-            // cancela, se limpia la memoria con CryptographicOperations.ZeroMemory en finally.
+            // con la latencia de red de Firebase únicamente cuando la red reporta Internet:
+            // si la red es Local o ConstrainedInternet evitamos competir por CPU con la verificación offline inminente.
             Task<AutenticacionOfflineServicio.ClaveOfflinePrederivada?>? tareaPreDerivacion = null;
             AutenticacionOfflineServicio.ClaveOfflinePrederivada? clavePrederivada = null;
-            if (_autenticacionOffline is AutenticacionOfflineServicio && !string.IsNullOrEmpty(contrasena))
+            if (!redAparentementeLimitada &&
+                accesoRedInicial == NetworkAccess.Internet &&
+                _autenticacionOffline is AutenticacionOfflineServicio &&
+                !string.IsNullOrEmpty(contrasena))
             {
                 string contrasenaLocal = contrasena;
                 tareaPreDerivacion = Task.Run<AutenticacionOfflineServicio.ClaveOfflinePrederivada?>(() =>
@@ -367,9 +374,10 @@ public class AutenticacionServicio : IAutenticacionServicio
                 var detalleFirebase = await _firebase.SignInDetalladoAsync(
                     correo,
                     contrasena,
+                    timeout: timeoutOnline,
                     cancellationToken: cancellationToken);
 
-                Debug.WriteLine($"[ACC-TRACE] op={opId} REMOTE_RESULT ok={detalleFirebase.Exito} err={detalleFirebase.TipoError} http={detalleFirebase.CodigoHttp?.ToString() ?? "none"} hasDate={detalleFirebase.FechaServidorUtc.HasValue} fallbackEligible={detalleFirebase.EsElegibleParaFallbackOffline} ms={swOp.ElapsedMilliseconds}");
+                AlmacenSeguroSincronizacion.TrazarAuthSegura($"[ACC-TRACE] op={opId} REMOTE_RESULT ok={detalleFirebase.Exito} err={detalleFirebase.TipoError} http={detalleFirebase.CodigoHttp?.ToString() ?? "none"} hasDate={detalleFirebase.FechaServidorUtc.HasValue} fallbackEligible={detalleFirebase.EsElegibleParaFallbackOffline} ms={swOp.ElapsedMilliseconds}");
 
                 if (!detalleFirebase.Exito ||
                     string.IsNullOrEmpty(detalleFirebase.IdToken) ||
@@ -379,15 +387,15 @@ public class AutenticacionServicio : IAutenticacionServicio
                     // Checkpoint B: evaluar fallback offline ÚNICAMENTE ante fallos de transporte estrictamente elegibles.
                     if (detalleFirebase.EsElegibleParaFallbackOffline)
                     {
-                        Debug.WriteLine($"[OFF-AUTH] op={opId} OFF_AUTH_NO_NETWORK err={detalleFirebase.TipoError}");
-                        Debug.WriteLine($"[OFF-AUTH] op={opId} OFF_AUTH_FALLBACK_SELECTED");
+                        AlmacenSeguroSincronizacion.TrazarAuthSegura($"[OFF-AUTH] op={opId} OFF_AUTH_NO_NETWORK err={detalleFirebase.TipoError}");
+                        AlmacenSeguroSincronizacion.TrazarAuthSegura($"[OFF-AUTH] op={opId} OFF_AUTH_FALLBACK_SELECTED");
                         var (resultadoOfflineLogin, genOffline) = await IntentarInicioSesionOfflineInternoAsync(
                             correo,
                             contrasena,
                             estadoPrevio,
                             cancellationToken);
                         generacionANotificar = genOffline;
-                        Debug.WriteLine($"[ACC-TRACE] op={opId} AUTH_DONE mode=offline_fallback ok={resultadoOfflineLogin.Usuario is not null} reason={resultadoOfflineLogin.MotivoFallo} gen={resultadoOfflineLogin.GeneracionSesion} ms={swOp.ElapsedMilliseconds}");
+                        AlmacenSeguroSincronizacion.TrazarAuthSegura($"[ACC-TRACE] op={opId} AUTH_DONE mode=offline_fallback ok={resultadoOfflineLogin.Usuario is not null} reason={resultadoOfflineLogin.MotivoFallo} gen={resultadoOfflineLogin.GeneracionSesion} ms={swOp.ElapsedMilliseconds}");
                         return resultadoOfflineLogin;
                     }
 
@@ -513,11 +521,11 @@ public class AutenticacionServicio : IAutenticacionServicio
                 string? avisoInformativo = null;
                 if (resultadoOffline.Habilitado)
                 {
-                    Debug.WriteLine($"[OFF-AUTH] op={opId} OFF_AUTH_RECORD_CREATED ms={swOffline.ElapsedMilliseconds}");
+                    AlmacenSeguroSincronizacion.TrazarAuthSegura($"[OFF-AUTH] op={opId} OFF_AUTH_RECORD_CREATED ms={swOffline.ElapsedMilliseconds}");
                 }
                 else
                 {
-                    Debug.WriteLine($"[OFF-AUTH] op={opId} OFF_AUTH_RECORD_NOT_CREATED revPrevOk={resultadoOffline.RevocacionAnteriorConfirmada} ms={swOffline.ElapsedMilliseconds}");
+                    AlmacenSeguroSincronizacion.TrazarAuthSegura($"[OFF-AUTH] op={opId} OFF_AUTH_RECORD_NOT_CREATED revPrevOk={resultadoOffline.RevocacionAnteriorConfirmada} ms={swOffline.ElapsedMilliseconds}");
                     if (!resultadoOffline.RevocacionAnteriorConfirmada)
                     {
                         Debug.WriteLine("[AUTENTICACION] Fallo la habilitacion offline y no pudo confirmarse revocacion previa: aplicando fail-closed (DT-03).");
@@ -628,7 +636,7 @@ public class AutenticacionServicio : IAutenticacionServicio
         // OBS-OFF-02 / H-007: jamás eludir auth_sesion_invalidada ni estado pendiente de limpieza.
         if (estadoPrevio == EstadoSesionLocal.RevocacionPendienteLimpieza)
         {
-            System.Diagnostics.Debug.WriteLine("[OFF-AUTH] OFF_AUTH_MARKER_BLOCKED");
+            AlmacenSeguroSincronizacion.TrazarAuthSegura("[OFF-AUTH] OFF_AUTH_MARKER_BLOCKED cause=RevocacionPendienteLimpieza");
             return (new ResultadoInicioSesion(
                 null,
                 MotivoFalloInicioSesion.AccesoOfflineRevocado,
@@ -637,9 +645,10 @@ public class AutenticacionServicio : IAutenticacionServicio
         }
 
         var estadoMarca = EvaluarMarcaInvalidacion();
+        AlmacenSeguroSincronizacion.TrazarAuthSegura($"[OFF-AUTH] OFF_AUTH_PRECHECK estadoPrevio={estadoPrevio} marcaInvalidada={estadoMarca}");
         if (estadoMarca == EstadoMarcaInvalidacion.Invalidada)
         {
-            System.Diagnostics.Debug.WriteLine("[OFF-AUTH] OFF_AUTH_MARKER_BLOCKED");
+            AlmacenSeguroSincronizacion.TrazarAuthSegura("[OFF-AUTH] OFF_AUTH_MARKER_BLOCKED cause=auth_sesion_invalidada");
             RestaurarEstadoSiEstabaAutenticando(estadoPrevio);
             return (new ResultadoInicioSesion(
                 null,
@@ -650,7 +659,7 @@ public class AutenticacionServicio : IAutenticacionServicio
 
         if (estadoMarca == EstadoMarcaInvalidacion.NoVerificable)
         {
-            System.Diagnostics.Debug.WriteLine("[OFF-AUTH] OFF_AUTH_RECORD_INVALID");
+            AlmacenSeguroSincronizacion.TrazarAuthSegura("[OFF-AUTH] OFF_AUTH_RECORD_INVALID cause=marca_no_verificable");
             RestaurarEstadoSiEstabaAutenticando(estadoPrevio);
             return (new ResultadoInicioSesion(
                 null,
@@ -700,7 +709,7 @@ public class AutenticacionServicio : IAutenticacionServicio
                 0), 0);
         }
 
-        System.Diagnostics.Debug.WriteLine("[OFF-AUTH] OFF_AUTH_LOCAL_VALIDATED");
+        AlmacenSeguroSincronizacion.TrazarAuthSegura("[OFF-AUTH] OFF_AUTH_LOCAL_VALIDATED");
 
         // 1. Invalidar cualquier estado previo en memoria y limpiar cachés H-008.
         long generacionANotificar = InvalidarEstadoEnMemoriaYLimpiarTemporal(EstadoSesionLocal.Autenticando);
@@ -724,6 +733,7 @@ public class AutenticacionServicio : IAutenticacionServicio
 
         if (!identidadSeguraOk)
         {
+            AlmacenSeguroSincronizacion.TrazarAuthSegura("[OFF-AUTH] OFF_AUTH_IDENTITY_STORAGE_FAIL");
             generacionANotificar = InvalidarEstadoEnMemoriaYLimpiarTemporal(EstadoSesionLocal.SinSesion);
             return (new ResultadoInicioSesion(
                 null,
@@ -764,7 +774,7 @@ public class AutenticacionServicio : IAutenticacionServicio
             forzarNuevaGeneracion: true,
             autorizarEjecucionActual: true);
 
-        System.Diagnostics.Debug.WriteLine("[OFF-AUTH] OFF_AUTH_SESSION_PUBLISHED");
+        AlmacenSeguroSincronizacion.TrazarAuthSegura("[OFF-AUTH] OFF_AUTH_SESSION_PUBLISHED");
 
         return (new ResultadoInicioSesion(
             usuarioLocal,
@@ -985,7 +995,7 @@ public class AutenticacionServicio : IAutenticacionServicio
         try
         {
             var acceso = Connectivity.Current?.NetworkAccess;
-            return acceso is NetworkAccess.None or NetworkAccess.Local;
+            return acceso is NetworkAccess.None or NetworkAccess.Local or NetworkAccess.ConstrainedInternet;
         }
         catch
         {
@@ -1512,9 +1522,18 @@ public class AutenticacionServicio : IAutenticacionServicio
         MotivoCierreSesion motivo = MotivoCierreSesion.CierreExplicitoUsuario,
         long opId = 0)
     {
-        var estadoObjetivo = motivo == MotivoCierreSesion.RecreacionActividadOFalloNavegacion
-            ? EstadoSesionLocal.SinSesion
-            : EstadoSesionLocal.SesionInvalidada;
+        // Política autorizada (Opción A):
+        // - CierreExplicitoUsuario invalida la sesión activa (memoria, tokens, SecureStorage de sesión,
+        //   SQLite SesionIniciada=0, generación H-008 y pilas privadas), pero CONSERVA la autorización
+        //   offline válida (clave, registro, vencimiento original de 30d y contadores de bloqueo).
+        // - InvalidacionSeguridad además marca auth_sesion_invalidada=true y revoca las claves offline.
+        // - RecreacionActividadOFalloNavegacion invalida únicamente el estado activo en memoria/runtime.
+        bool revocarAutorizacionOffline = motivo == MotivoCierreSesion.InvalidacionSeguridad;
+        bool limpiarSesionActivaPersistida = motivo != MotivoCierreSesion.RecreacionActividadOFalloNavegacion;
+
+        var estadoObjetivo = revocarAutorizacionOffline
+            ? EstadoSesionLocal.SesionInvalidada
+            : EstadoSesionLocal.SinSesion;
 
         var generacionInvalidada = InvalidarEstadoEnMemoriaYLimpiarTemporal(estadoObjetivo);
         Debug.WriteLine($"[ACC-TRACE] op={opId} LOGOUT_MEMORY_INVALIDATED motivo={motivo} gen={generacionInvalidada}");
@@ -1523,7 +1542,7 @@ public class AutenticacionServicio : IAutenticacionServicio
         bool revocacionOfflineOk = true;
         bool limpiezaSeguraOk = true;
 
-        if (motivo != MotivoCierreSesion.RecreacionActividadOFalloNavegacion)
+        if (revocarAutorizacionOffline)
         {
             marcaOk = MarcarSesionInvalidada(true);
 
@@ -1550,7 +1569,7 @@ public class AutenticacionServicio : IAutenticacionServicio
             Debug.WriteLine($"[AUTENTICACION] op={opId} Error cerrando sesion en FirebaseConexion ({ex.GetType().Name}).");
         }
 
-        if (motivo != MotivoCierreSesion.RecreacionActividadOFalloNavegacion)
+        if (limpiarSesionActivaPersistida)
         {
             try
             {
@@ -1575,7 +1594,7 @@ public class AutenticacionServicio : IAutenticacionServicio
         }
 
         bool exitoCompleto = marcaOk && revocacionOfflineOk && resultadoFirebase && limpiezaSeguraOk && cierreSqliteOk;
-        if (!exitoCompleto && motivo != MotivoCierreSesion.RecreacionActividadOFalloNavegacion)
+        if (!exitoCompleto && limpiarSesionActivaPersistida)
         {
             lock (_estadoSesionSync)
             {
@@ -1583,7 +1602,7 @@ public class AutenticacionServicio : IAutenticacionServicio
             }
         }
 
-        Debug.WriteLine($"[ACC-TRACE] op={opId} LOGOUT_STEPS motivo={motivo} marker={marcaOk} offlineRev={revocacionOfflineOk} fb={resultadoFirebase} storage={limpiezaSeguraOk} sqlite={cierreSqliteOk} ok={exitoCompleto}");
+        AlmacenSeguroSincronizacion.TrazarAuthSegura($"[ACC-TRACE] op={opId} LOGOUT_STEPS motivo={motivo} revOffline={revocarAutorizacionOffline} marker={marcaOk} offlineRev={revocacionOfflineOk} fb={resultadoFirebase} storage={limpiezaSeguraOk} sqlite={cierreSqliteOk} ok={exitoCompleto}");
         return (exitoCompleto, generacionInvalidada);
     }
 

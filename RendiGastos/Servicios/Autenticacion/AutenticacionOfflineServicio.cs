@@ -10,43 +10,67 @@ internal static class AlmacenSeguroSincronizacion
 {
     private static readonly SemaphoreSlim Gate = new(1, 1);
 
+    internal static void TrazarAuthSegura(string mensaje)
+    {
+        Debug.WriteLine(mensaje);
+#if ANDROID && DEBUG
+        try
+        {
+            Android.Util.Log.Info("RG_AUTH", mensaje);
+        }
+        catch
+        {
+            // Ignorar si Android.Util.Log no está disponible
+        }
+#endif
+    }
+
 #if ANDROID
     private static readonly string AndroidAlias =
         $"{Android.App.Application.Context.PackageName}.microsoft.maui.essentials.preferences";
+    private static readonly string AndroidOfflineAlias =
+        $"{Android.App.Application.Context.PackageName}.rendigastos.offline_auth.v1";
     private static Android.Content.ISharedPreferences? _cachedAndroidPrefs;
+    private static Android.Content.ISharedPreferences? _cachedAndroidOfflinePrefs;
     private static int _precalentamientoAndroidIniciado;
+
+    private static bool EsClaveOffline(string key) =>
+        string.Equals(key, AutenticacionOfflineServicio.KeyDeviceKey, StringComparison.Ordinal) ||
+        string.Equals(key, AutenticacionOfflineServicio.KeyRecord, StringComparison.Ordinal) ||
+        string.Equals(key, AutenticacionOfflineServicio.KeyLockout, StringComparison.Ordinal);
 
     private static bool EsExcepcionCorrupcionKeyStore(Exception ex)
     {
         return ex is Android.Security.KeyStoreException
             or Java.Security.KeyStoreException
             or Javax.Crypto.BadPaddingException
+            or Java.Security.GeneralSecurityException
             || string.Equals(ex.GetType().Name, "InvalidProtocolBufferException", StringComparison.Ordinal);
     }
 
-    private static void LimpiarArchivoPreferenciasCorruptoAndroid()
+    private static void LimpiarArchivoPreferenciasCorruptoAndroid(string alias)
     {
         try
         {
             using var rawPrefs = Android.App.Application.Context.GetSharedPreferences(
-                AndroidAlias,
+                alias,
                 Android.Content.FileCreationMode.Private);
             using var editor = rawPrefs?.Edit();
             editor?.Clear()?.Commit();
         }
         catch (Exception ex)
         {
-            Debug.WriteLine($"[AUTH-STORAGE] Aviso limpiando preferencias corruptas ({ex.GetType().Name}).");
+            TrazarAuthSegura($"[AUTH-STORAGE] Aviso limpiando preferencias corruptas ({ex.GetType().Name}).");
         }
     }
 
-    private static Android.Content.ISharedPreferences CrearEncryptedSharedPreferencesAndroid()
+    private static Android.Content.ISharedPreferences CrearEncryptedSharedPreferencesAndroid(string alias)
     {
         var context = Android.App.Application.Context;
 #pragma warning disable CS0618 // Compatibilidad exacta con Microsoft.Maui.Storage.SecureStorageImplementation en .NET MAUI 10
         var keyScheme = AndroidX.Security.Crypto.MasterKey.KeyScheme.Aes256Gcm
             ?? throw new InvalidOperationException("No se pudo resolver KeyScheme AES256_GCM.");
-        var masterKeyBuilder = new AndroidX.Security.Crypto.MasterKey.Builder(context, AndroidAlias);
+        var masterKeyBuilder = new AndroidX.Security.Crypto.MasterKey.Builder(context, alias);
         masterKeyBuilder.SetKeyScheme(keyScheme);
         var masterKey = masterKeyBuilder.Build()
             ?? throw new InvalidOperationException("No se pudo construir MasterKey de Android KeyStore.");
@@ -58,7 +82,7 @@ internal static class AlmacenSeguroSincronizacion
 
         return AndroidX.Security.Crypto.EncryptedSharedPreferences.Create(
                    context,
-                   AndroidAlias,
+                   alias,
                    masterKey,
                    keyEncryptionScheme,
                    valueEncryptionScheme)
@@ -66,29 +90,49 @@ internal static class AlmacenSeguroSincronizacion
 #pragma warning restore CS0618
     }
 
-    private static Android.Content.ISharedPreferences ObtenerEncryptedPrefsBloqueado()
+    private static Android.Content.ISharedPreferences ObtenerEncryptedPrefsBloqueado(bool esBovedaOffline, bool permitirLimpiarSiCorrupto)
     {
-        if (_cachedAndroidPrefs is not null)
-            return _cachedAndroidPrefs;
+        ref var cache = ref (esBovedaOffline ? ref _cachedAndroidOfflinePrefs : ref _cachedAndroidPrefs);
+        string alias = esBovedaOffline ? AndroidOfflineAlias : AndroidAlias;
+
+        if (cache is not null)
+            return cache;
 
         try
         {
-            _cachedAndroidPrefs = CrearEncryptedSharedPreferencesAndroid();
-            return _cachedAndroidPrefs;
+            cache = CrearEncryptedSharedPreferencesAndroid(alias);
+            return cache;
         }
-        catch (Exception ex) when (EsExcepcionCorrupcionKeyStore(ex))
+        catch (Exception ex1) when (EsExcepcionCorrupcionKeyStore(ex1))
         {
-            Debug.WriteLine($"[AUTH-STORAGE] KeyStore/EncryptedSharedPreferences corrupto ({ex.GetType().Name}); reiniciando almacén cifrado.");
-            LimpiarArchivoPreferenciasCorruptoAndroid();
-            _cachedAndroidPrefs = CrearEncryptedSharedPreferencesAndroid();
-            return _cachedAndroidPrefs;
+            TrazarAuthSegura($"[AUTH-STORAGE] Primer intento fallido abriendo boveda={(esBovedaOffline ? "offline" : "shared")} ex={ex1.GetType().Name}; reintentando sin borrar.");
+            InvalidarCacheAndroidBloqueado(esBovedaOffline);
+            try
+            {
+                cache = CrearEncryptedSharedPreferencesAndroid(alias);
+                return cache;
+            }
+            catch (Exception ex2) when (EsExcepcionCorrupcionKeyStore(ex2))
+            {
+                if (!permitirLimpiarSiCorrupto)
+                {
+                    TrazarAuthSegura($"[AUTH-STORAGE] Reintento fallido en lectura boveda={(esBovedaOffline ? "offline" : "shared")} ex={ex2.GetType().Name}; conservando archivo sin borrar.");
+                    throw;
+                }
+
+                TrazarAuthSegura($"[AUTH-STORAGE] Corrupcion confirmada al escribir en boveda={(esBovedaOffline ? "offline" : "shared")} ex={ex2.GetType().Name}; reiniciando boveda.");
+                LimpiarArchivoPreferenciasCorruptoAndroid(alias);
+                cache = CrearEncryptedSharedPreferencesAndroid(alias);
+                return cache;
+            }
         }
     }
 
-    private static void InvalidarCacheAndroidBloqueado()
+    private static void InvalidarCacheAndroidBloqueado(bool esBovedaOffline)
     {
-        var prev = _cachedAndroidPrefs;
-        _cachedAndroidPrefs = null;
+        ref var cache = ref (esBovedaOffline ? ref _cachedAndroidOfflinePrefs : ref _cachedAndroidPrefs);
+        var prev = cache;
+        cache = null;
         try
         {
             prev?.Dispose();
@@ -99,7 +143,7 @@ internal static class AlmacenSeguroSincronizacion
         }
     }
 
-    private static string? LeerClaveAndroidBloqueado(Android.Content.ISharedPreferences prefs, string key)
+    private static string? LeerClaveAndroidBloqueado(Android.Content.ISharedPreferences prefs, string key, bool esBovedaOffline)
     {
         try
         {
@@ -107,27 +151,50 @@ internal static class AlmacenSeguroSincronizacion
         }
         catch (Exception ex) when (ex is Java.Security.GeneralSecurityException or Java.Lang.SecurityException)
         {
-            Debug.WriteLine($"[AUTH-STORAGE] Error descifrando clave '{key}' ({ex.GetType().Name}); eliminando entrada corrupta.");
-            try
-            {
-                using var editor = prefs.Edit();
-                editor?.Remove(key)?.Commit();
-            }
-            catch
-            {
-                InvalidarCacheAndroidBloqueado();
-            }
+            TrazarAuthSegura($"[AUTH-STORAGE] Error descifrando clave en boveda={(esBovedaOffline ? "offline" : "shared")} ({ex.GetType().Name}).");
+            InvalidarCacheAndroidBloqueado(esBovedaOffline);
             return null;
         }
     }
 
-    private static void AplicarLoteAndroidBloqueado(
+    private static string? LeerClaveConFallbackLegadoAndroidBloqueado(string key)
+    {
+        if (!EsClaveOffline(key))
+        {
+            var prefsShared = ObtenerEncryptedPrefsBloqueado(esBovedaOffline: false, permitirLimpiarSiCorrupto: false);
+            return LeerClaveAndroidBloqueado(prefsShared, key, esBovedaOffline: false);
+        }
+
+        var prefsOffline = ObtenerEncryptedPrefsBloqueado(esBovedaOffline: true, permitirLimpiarSiCorrupto: false);
+        var valor = LeerClaveAndroidBloqueado(prefsOffline, key, esBovedaOffline: true);
+        if (valor is not null)
+            return valor;
+
+        // Compatibilidad de lectura única con instalaciones previas que aún tengan las claves en el alias compartido.
+        try
+        {
+            var prefsLegado = ObtenerEncryptedPrefsBloqueado(esBovedaOffline: false, permitirLimpiarSiCorrupto: false);
+            return LeerClaveAndroidBloqueado(prefsLegado, key, esBovedaOffline: false);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static void AplicarLoteEnBovedaAndroidBloqueado(
+        bool esBovedaOffline,
         IReadOnlyList<string>? keysToRemove,
         IReadOnlyList<KeyValuePair<string, string>>? entriesToSet)
     {
+        bool hayRemociones = keysToRemove is { Count: > 0 };
+        bool hayEscrituras = entriesToSet is { Count: > 0 };
+        if (!hayRemociones && !hayEscrituras)
+            return;
+
         try
         {
-            var prefs = ObtenerEncryptedPrefsBloqueado();
+            var prefs = ObtenerEncryptedPrefsBloqueado(esBovedaOffline, permitirLimpiarSiCorrupto: hayEscrituras);
             using var editor = prefs.Edit()
                 ?? throw new InvalidOperationException("No se pudo abrir el editor de almacenamiento seguro.");
 
@@ -153,14 +220,81 @@ internal static class AlmacenSeguroSincronizacion
 
             if (!editor.Commit())
             {
-                InvalidarCacheAndroidBloqueado();
+                InvalidarCacheAndroidBloqueado(esBovedaOffline);
                 throw new IOException("No se pudo confirmar la transacción en EncryptedSharedPreferences.");
             }
         }
         catch
         {
-            InvalidarCacheAndroidBloqueado();
+            InvalidarCacheAndroidBloqueado(esBovedaOffline);
             throw;
+        }
+    }
+
+    private static void AplicarLoteAndroidBloqueado(
+        IReadOnlyList<string>? keysToRemove,
+        IReadOnlyList<KeyValuePair<string, string>>? entriesToSet)
+    {
+        List<string>? remOffline = null;
+        List<string>? remShared = null;
+        if (keysToRemove is not null)
+        {
+            for (int i = 0; i < keysToRemove.Count; i++)
+            {
+                var k = keysToRemove[i];
+                if (EsClaveOffline(k))
+                {
+                    (remOffline ??= new List<string>()).Add(k);
+                    // Al revocar/eliminar claves offline, limpiar también cualquier copia legada en el alias compartido.
+                    (remShared ??= new List<string>()).Add(k);
+                }
+                else
+                {
+                    (remShared ??= new List<string>()).Add(k);
+                }
+            }
+        }
+
+        List<KeyValuePair<string, string>>? setOffline = null;
+        List<KeyValuePair<string, string>>? setShared = null;
+        if (entriesToSet is not null)
+        {
+            for (int i = 0; i < entriesToSet.Count; i++)
+            {
+                var kv = entriesToSet[i];
+                if (EsClaveOffline(kv.Key))
+                    (setOffline ??= new List<KeyValuePair<string, string>>()).Add(kv);
+                else
+                    (setShared ??= new List<KeyValuePair<string, string>>()).Add(kv);
+            }
+        }
+
+        if (remOffline is not null || setOffline is not null)
+        {
+            AplicarLoteEnBovedaAndroidBloqueado(esBovedaOffline: true, remOffline, setOffline);
+        }
+
+        if (remShared is not null || setShared is not null)
+        {
+            // Si solo se limpian claves offline legadas en la bóveda compartida y esa bóveda falla, no bloquear la operación principal.
+            bool soloLimpiezaLegadaOffline = setShared is null &&
+                                             remShared is not null &&
+                                             remShared.TrueForAll(EsClaveOffline);
+            if (soloLimpiezaLegadaOffline)
+            {
+                try
+                {
+                    AplicarLoteEnBovedaAndroidBloqueado(esBovedaOffline: false, remShared, null);
+                }
+                catch (Exception ex)
+                {
+                    TrazarAuthSegura($"[AUTH-STORAGE] Aviso limpiando copias legadas offline ({ex.GetType().Name}).");
+                }
+            }
+            else
+            {
+                AplicarLoteEnBovedaAndroidBloqueado(esBovedaOffline: false, remShared, setShared);
+            }
         }
     }
 #endif
@@ -177,13 +311,14 @@ internal static class AlmacenSeguroSincronizacion
             try
             {
                 var sw = Stopwatch.StartNew();
-                _ = ObtenerEncryptedPrefsBloqueado();
-                Debug.WriteLine($"[AUTH-STORAGE] Precalentamiento Android EncryptedSharedPreferences completado en {sw.ElapsedMilliseconds}ms.");
+                _ = ObtenerEncryptedPrefsBloqueado(esBovedaOffline: true, permitirLimpiarSiCorrupto: false);
+                _ = ObtenerEncryptedPrefsBloqueado(esBovedaOffline: false, permitirLimpiarSiCorrupto: false);
+                TrazarAuthSegura($"[AUTH-STORAGE] Precalentamiento Android bovedas completado en {sw.ElapsedMilliseconds}ms.");
             }
             catch (Exception ex)
             {
                 Volatile.Write(ref _precalentamientoAndroidIniciado, 0);
-                Debug.WriteLine($"[AUTH-STORAGE] Aviso precalentando almacenamiento seguro ({ex.GetType().Name}).");
+                TrazarAuthSegura($"[AUTH-STORAGE] Aviso precalentando almacenamiento seguro ({ex.GetType().Name}).");
             }
             finally
             {
@@ -199,11 +334,7 @@ internal static class AlmacenSeguroSincronizacion
         try
         {
 #if ANDROID
-            return await Task.Run(() =>
-            {
-                var prefs = ObtenerEncryptedPrefsBloqueado();
-                return LeerClaveAndroidBloqueado(prefs, key);
-            }).ConfigureAwait(false);
+            return await Task.Run(() => LeerClaveConFallbackLegadoAndroidBloqueado(key)).ConfigureAwait(false);
 #else
             return await SecureStorage.GetAsync(key).ConfigureAwait(false);
 #endif
@@ -226,12 +357,60 @@ internal static class AlmacenSeguroSincronizacion
 #if ANDROID
             return await Task.Run(() =>
             {
-                var prefs = ObtenerEncryptedPrefsBloqueado();
                 var dict = new Dictionary<string, string?>(keys.Count, StringComparer.Ordinal);
+                bool todasOffline = true;
+                for (int i = 0; i < keys.Count; i++)
+                {
+                    if (!EsClaveOffline(keys[i]))
+                    {
+                        todasOffline = false;
+                        break;
+                    }
+                }
+
+                if (todasOffline)
+                {
+                    var prefsOffline = ObtenerEncryptedPrefsBloqueado(esBovedaOffline: true, permitirLimpiarSiCorrupto: false);
+                    bool algunaEnDedicada = false;
+                    for (int i = 0; i < keys.Count; i++)
+                    {
+                        var key = keys[i];
+                        var v = LeerClaveAndroidBloqueado(prefsOffline, key, esBovedaOffline: true);
+                        dict[key] = v;
+                        if (v is not null) algunaEnDedicada = true;
+                    }
+
+                    if (!algunaEnDedicada)
+                    {
+                        try
+                        {
+                            var prefsLegado = ObtenerEncryptedPrefsBloqueado(esBovedaOffline: false, permitirLimpiarSiCorrupto: false);
+                            bool algunaEnLegado = false;
+                            for (int i = 0; i < keys.Count; i++)
+                            {
+                                var key = keys[i];
+                                var v = LeerClaveAndroidBloqueado(prefsLegado, key, esBovedaOffline: false);
+                                dict[key] = v;
+                                if (v is not null) algunaEnLegado = true;
+                            }
+                            if (algunaEnLegado)
+                            {
+                                TrazarAuthSegura("[AUTH-STORAGE] Lectura offline satisfecha desde boveda legada.");
+                            }
+                        }
+                        catch (Exception ex)
+                        {
+                            TrazarAuthSegura($"[AUTH-STORAGE] Aviso leyendo boveda legada ({ex.GetType().Name}).");
+                        }
+                    }
+
+                    return dict;
+                }
+
                 for (int i = 0; i < keys.Count; i++)
                 {
                     var key = keys[i];
-                    dict[key] = LeerClaveAndroidBloqueado(prefs, key);
+                    dict[key] = LeerClaveConFallbackLegadoAndroidBloqueado(key);
                 }
                 return dict;
             }).ConfigureAwait(false);
@@ -595,7 +774,7 @@ public sealed class AutenticacionOfflineServicio : IAutenticacionOfflineServicio
     {
         if (!EsUidValido(uid) || string.IsNullOrWhiteSpace(correo) || string.IsNullOrEmpty(contrasena))
         {
-            Debug.WriteLine("[OFF-AUTH] OFF_AUTH_CREATE_FAIL_PARAMS");
+            AlmacenSeguroSincronizacion.TrazarAuthSegura("[OFF-AUTH] OFF_AUTH_CREATE_FAIL_PARAMS");
             var rev = await RevocarAutorizacionAsync().ConfigureAwait(false);
             return new ResultadoHabilitacionOffline(false, rev.Exito, "Parámetros de identidad inválidos.");
         }
@@ -606,7 +785,7 @@ public sealed class AutenticacionOfflineServicio : IAutenticacionOfflineServicio
 
         if (!EsFechaPlausible(nowUtc))
         {
-            Debug.WriteLine("[OFF-AUTH] OFF_AUTH_CREATE_FAIL_DEVICE_CLOCK");
+            AlmacenSeguroSincronizacion.TrazarAuthSegura("[OFF-AUTH] OFF_AUTH_CREATE_FAIL_DEVICE_CLOCK");
             var rev = await RevocarAutorizacionAsync().ConfigureAwait(false);
             return new ResultadoHabilitacionOffline(false, rev.Exito, "El reloj del dispositivo no tiene una fecha válida.");
         }
@@ -620,7 +799,7 @@ public sealed class AutenticacionOfflineServicio : IAutenticacionOfflineServicio
             var desfase = (nowUtc - serverUtc).Duration();
             if (desfase > ToleranciaDesfaseServidor)
             {
-                Debug.WriteLine($"[OFF-AUTH] OFF_AUTH_CREATE_FAIL_CLOCK_SKEW skewSec={(long)desfase.TotalSeconds}");
+                AlmacenSeguroSincronizacion.TrazarAuthSegura($"[OFF-AUTH] OFF_AUTH_CREATE_FAIL_CLOCK_SKEW skewSec={(long)desfase.TotalSeconds}");
                 var rev = await RevocarAutorizacionAsync().ConfigureAwait(false);
                 return new ResultadoHabilitacionOffline(
                     false,
@@ -748,7 +927,7 @@ public sealed class AutenticacionOfflineServicio : IAutenticacionOfflineServicio
 
             if (!verificado)
             {
-                Debug.WriteLine("[OFF-AUTH] OFF_AUTH_CREATE_FAIL_VERIFY");
+                AlmacenSeguroSincronizacion.TrazarAuthSegura("[OFF-AUTH] OFF_AUTH_CREATE_FAIL_VERIFY");
                 var rev = await RevocarAutorizacionAsync().ConfigureAwait(false);
                 return new ResultadoHabilitacionOffline(
                     false,
@@ -760,14 +939,13 @@ public sealed class AutenticacionOfflineServicio : IAutenticacionOfflineServicio
         }
         catch (OperationCanceledException)
         {
-            Debug.WriteLine("[OFF-AUTH] OFF_AUTH_CREATE_CANCELLED");
+            AlmacenSeguroSincronizacion.TrazarAuthSegura("[OFF-AUTH] OFF_AUTH_CREATE_CANCELLED");
             var rev = await RevocarAutorizacionAsync().ConfigureAwait(false);
             return new ResultadoHabilitacionOffline(false, rev.Exito, "La habilitación del acceso sin conexión fue cancelada.");
         }
         catch (Exception ex)
         {
-            Debug.WriteLine($"[OFF-AUTH] OFF_AUTH_CREATE_FAIL_STORAGE ex={ex.GetType().Name}");
-            Debug.WriteLine($"[AUTH-OFFLINE] Error creando autorización offline ({ex.GetType().Name}).");
+            AlmacenSeguroSincronizacion.TrazarAuthSegura($"[OFF-AUTH] OFF_AUTH_CREATE_FAIL_STORAGE ex={ex.GetType().Name}");
             var rev = await RevocarAutorizacionAsync().ConfigureAwait(false);
             return new ResultadoHabilitacionOffline(
                 false,
@@ -812,7 +990,7 @@ public sealed class AutenticacionOfflineServicio : IAutenticacionOfflineServicio
             }
             catch (Exception ex)
             {
-                System.Diagnostics.Debug.WriteLine($"[AUTH-OFFLINE] Error leyendo SecureStorage ({ex.GetType().Name}).");
+                AlmacenSeguroSincronizacion.TrazarAuthSegura($"[OFF-AUTH] VERIFY_STAGE=read_ex ex={ex.GetType().Name}");
                 var rev = await RevocarAutorizacionAsync().ConfigureAwait(false);
                 return CrearRechazo(
                     MotivoRechazoOffline.AlmacenamientoCorruptoOInaccesible,
@@ -821,7 +999,7 @@ public sealed class AutenticacionOfflineServicio : IAutenticacionOfflineServicio
             }
 
             // Primera vez en el dispositivo (ninguna de las 3 claves existe)
-            Debug.WriteLine($"[OFF-AUTH] OFF_AUTH_STORAGE_STATE k={(keyBase64 is not null ? 1 : 0)} r={(recordJson is not null ? 1 : 0)} l={(lockoutJson is not null ? 1 : 0)}");
+            AlmacenSeguroSincronizacion.TrazarAuthSegura($"[OFF-AUTH] OFF_AUTH_STORAGE_STATE k={(keyBase64 is not null ? 1 : 0)} r={(recordJson is not null ? 1 : 0)} l={(lockoutJson is not null ? 1 : 0)}");
             if (keyBase64 is null && recordJson is null && lockoutJson is null)
             {
                 return CrearRechazo(MotivoRechazoOffline.NoHabilitadoEnDispositivo);
@@ -832,6 +1010,7 @@ public sealed class AutenticacionOfflineServicio : IAutenticacionOfflineServicio
                 string.IsNullOrWhiteSpace(recordJson) ||
                 string.IsNullOrWhiteSpace(lockoutJson))
             {
+                AlmacenSeguroSincronizacion.TrazarAuthSegura("[OFF-AUTH] VERIFY_STAGE=partial_keys");
                 var rev = await RevocarAutorizacionAsync().ConfigureAwait(false);
                 return CrearRechazo(
                     MotivoRechazoOffline.AlmacenamientoCorruptoOInaccesible,
@@ -841,6 +1020,7 @@ public sealed class AutenticacionOfflineServicio : IAutenticacionOfflineServicio
 
             if (!IntentarDecodificarBytesExactos(keyBase64, LongitudClaveDispositivoBytes, out claveDispositivo))
             {
+                AlmacenSeguroSincronizacion.TrazarAuthSegura("[OFF-AUTH] VERIFY_STAGE=key_decode_fail");
                 var rev = await RevocarAutorizacionAsync().ConfigureAwait(false);
                 return CrearRechazo(
                     MotivoRechazoOffline.AlmacenamientoCorruptoOInaccesible,
@@ -857,6 +1037,7 @@ public sealed class AutenticacionOfflineServicio : IAutenticacionOfflineServicio
             }
             catch
             {
+                AlmacenSeguroSincronizacion.TrazarAuthSegura("[OFF-AUTH] VERIFY_STAGE=json_fail");
                 var rev = await RevocarAutorizacionAsync().ConfigureAwait(false);
                 return CrearRechazo(
                     MotivoRechazoOffline.AlmacenamientoCorruptoOInaccesible,
@@ -871,6 +1052,7 @@ public sealed class AutenticacionOfflineServicio : IAutenticacionOfflineServicio
                 !string.Equals(registro.Uid, bloqueo.Uid, StringComparison.Ordinal) ||
                 registro.KeyEpoch != bloqueo.KeyEpoch)
             {
+                AlmacenSeguroSincronizacion.TrazarAuthSegura("[OFF-AUTH] VERIFY_STAGE=mac_or_struct_fail");
                 var rev = await RevocarAutorizacionAsync().ConfigureAwait(false);
                 return CrearRechazo(
                     MotivoRechazoOffline.AlmacenamientoCorruptoOInaccesible,
@@ -909,11 +1091,13 @@ public sealed class AutenticacionOfflineServicio : IAutenticacionOfflineServicio
             if (estadoReloj.AnomaliaReloj ||
                 DetectaRetrocesoEnBloqueo(nowUtc, nowElapsedMs, bloqueo))
             {
+                AlmacenSeguroSincronizacion.TrazarAuthSegura($"[OFF-AUTH] VERIFY_STAGE=clock_anomaly anomalia={estadoReloj.AnomaliaReloj}");
                 return CrearRechazo(MotivoRechazoOffline.AnomaliaReloj);
             }
 
             if (estadoReloj.Expirado)
             {
+                AlmacenSeguroSincronizacion.TrazarAuthSegura("[OFF-AUTH] VERIFY_STAGE=expired");
                 await AvanzarMarcaObservadaSiCorrespondeAsync(claveDispositivo!, registro, nowUtc, nowElapsedMs).ConfigureAwait(false);
                 return CrearRechazo(MotivoRechazoOffline.AutorizacionExpirada);
             }
