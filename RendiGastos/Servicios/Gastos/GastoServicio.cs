@@ -6,8 +6,70 @@ using SQLite;
 
 namespace RendiGastos.Servicios.Gastos;
 
+public sealed record InstantaneaConcurrenciaGasto(
+    string Id,
+    string UsuarioId,
+    string Descripcion,
+    decimal Monto,
+    string Moneda,
+    DateTime Fecha,
+    string CategoriaGastoId,
+    string Estado,
+    string? RendicionId,
+    string? ComprobanteId,
+    bool OrigenScanit,
+    string? RendicionEstado,
+    string? ComprobanteTipo,
+    string? ComprobanteRuc,
+    string? ComprobanteSerieNumero,
+    decimal ComprobanteSubtotal,
+    decimal ComprobanteIgv,
+    decimal ComprobanteTotal,
+    string? ComprobanteImagenRuta)
+{
+    public static InstantaneaConcurrenciaGasto DesdeGasto(Gasto gasto, string? rendicionEstado = null)
+    {
+        ArgumentNullException.ThrowIfNull(gasto);
+
+        return new InstantaneaConcurrenciaGasto(
+            Id: gasto.Id ?? string.Empty,
+            UsuarioId: gasto.UsuarioId ?? string.Empty,
+            Descripcion: gasto.Descripcion ?? string.Empty,
+            Monto: gasto.Monto,
+            Moneda: gasto.Moneda ?? string.Empty,
+            Fecha: gasto.Fecha,
+            CategoriaGastoId: gasto.CategoriaGastoId ?? string.Empty,
+            Estado: gasto.Estado ?? string.Empty,
+            RendicionId: gasto.RendicionId,
+            ComprobanteId: gasto.ComprobanteId,
+            OrigenScanit: gasto.OrigenScanit,
+            RendicionEstado: rendicionEstado,
+            ComprobanteTipo: gasto.Comprobante?.TipoComprobante,
+            ComprobanteRuc: gasto.Comprobante?.RucEmisor,
+            ComprobanteSerieNumero: gasto.Comprobante?.SerieNumero,
+            ComprobanteSubtotal: gasto.Comprobante?.Subtotal ?? 0m,
+            ComprobanteIgv: gasto.Comprobante?.Igv ?? 0m,
+            ComprobanteTotal: gasto.Comprobante?.Total ?? 0m,
+            ComprobanteImagenRuta: gasto.Comprobante?.ImagenRuta);
+    }
+}
+
+public sealed record SolicitudActualizacionGasto(
+    string GastoId,
+    string Descripcion,
+    decimal Monto,
+    string Moneda,
+    DateTime Fecha,
+    string CategoriaGastoId,
+    string TipoComprobante,
+    string RucEmisor,
+    string SerieNumero,
+    bool DescartarDesgloseTributario = false,
+    InstantaneaConcurrenciaGasto? InstantaneaEsperada = null);
+
 public class GastoServicio : IGastoServicio
 {
+    private const decimal ImporteMaximoGasto = 999999999.99m;
     private readonly SqliteServicio _sqlite;
     private readonly IAutenticacionServicio _autenticacion;
     private string? _ultimoError;
@@ -833,6 +895,454 @@ public class GastoServicio : IGastoServicio
         catch (Exception ex)
         {
             _ultimoError = $"No se pudo guardar el gasto en SQLite: {ex.Message}";
+            System.Diagnostics.Debug.WriteLine($"[SQLITE-GASTOS] {_ultimoError}");
+            return false;
+        }
+    }
+
+    private static bool TieneMaximoDosDecimales(decimal valor)
+    {
+        return decimal.Round(valor, 2, MidpointRounding.AwayFromZero) == valor;
+    }
+
+    private static bool EsRucEstructuralmenteValido(string ruc)
+    {
+        if (ruc.Length != 11)
+            return false;
+
+        foreach (char c in ruc)
+        {
+            if (!char.IsAsciiDigit(c))
+                return false;
+        }
+
+        return true;
+    }
+
+    private static bool EsTipoReciboPorHonorarios(string? tipoComprobante)
+    {
+        return !string.IsNullOrWhiteSpace(tipoComprobante) &&
+               (string.Equals(tipoComprobante.Trim(), "Recibo por Honorarios", StringComparison.OrdinalIgnoreCase) ||
+                tipoComprobante.Contains("Honorarios", StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static bool CoincideInstantaneaConcurrencia(
+        InstantaneaConcurrenciaGasto esperada,
+        Gasto actual,
+        Rendicion? rendicionActual,
+        Comprobante? comprobanteActual)
+    {
+        if (!string.Equals(esperada.Id, actual.Id, StringComparison.Ordinal) ||
+            !string.Equals(esperada.UsuarioId, actual.UsuarioId, StringComparison.Ordinal) ||
+            !string.Equals(esperada.Descripcion ?? string.Empty, actual.Descripcion ?? string.Empty, StringComparison.Ordinal) ||
+            esperada.Monto != actual.Monto ||
+            esperada.Fecha.Ticks != actual.Fecha.Ticks ||
+            !string.Equals(esperada.CategoriaGastoId ?? string.Empty, actual.CategoriaGastoId ?? string.Empty, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(esperada.Estado ?? string.Empty, actual.Estado ?? string.Empty, StringComparison.OrdinalIgnoreCase) ||
+            !string.Equals(esperada.RendicionId ?? string.Empty, actual.RendicionId ?? string.Empty, StringComparison.Ordinal) ||
+            !string.Equals(esperada.ComprobanteId ?? string.Empty, actual.ComprobanteId ?? string.Empty, StringComparison.Ordinal) ||
+            esperada.OrigenScanit != actual.OrigenScanit)
+        {
+            return false;
+        }
+
+        string monedaEspNorm = IntentarNormalizarMoneda(esperada.Moneda, out var mEsp, out _)
+            ? mEsp
+            : (esperada.Moneda?.Trim().ToUpperInvariant() ?? string.Empty);
+        string monedaActNorm = IntentarNormalizarMoneda(actual.Moneda, out var mAct, out _)
+            ? mAct
+            : (actual.Moneda?.Trim().ToUpperInvariant() ?? string.Empty);
+        if (!string.Equals(monedaEspNorm, monedaActNorm, StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        if (!string.IsNullOrWhiteSpace(esperada.RendicionId) || rendicionActual is not null)
+        {
+            if (rendicionActual is null)
+                return false;
+
+            if (!string.IsNullOrWhiteSpace(esperada.RendicionEstado) &&
+                !string.Equals(esperada.RendicionEstado, rendicionActual.Estado, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+        }
+
+        if (comprobanteActual is not null)
+        {
+            if (!string.Equals(esperada.ComprobanteTipo ?? string.Empty, comprobanteActual.TipoComprobante ?? string.Empty, StringComparison.Ordinal) ||
+                !string.Equals(esperada.ComprobanteRuc ?? string.Empty, comprobanteActual.RucEmisor ?? string.Empty, StringComparison.Ordinal) ||
+                !string.Equals(esperada.ComprobanteSerieNumero ?? string.Empty, comprobanteActual.SerieNumero ?? string.Empty, StringComparison.Ordinal) ||
+                esperada.ComprobanteSubtotal != comprobanteActual.Subtotal ||
+                esperada.ComprobanteIgv != comprobanteActual.Igv ||
+                esperada.ComprobanteTotal != comprobanteActual.Total ||
+                !string.Equals(esperada.ComprobanteImagenRuta ?? string.Empty, comprobanteActual.ImagenRuta ?? string.Empty, StringComparison.Ordinal))
+            {
+                return false;
+            }
+        }
+        else if (!string.IsNullOrWhiteSpace(esperada.ComprobanteId))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
+    public Task<bool> ActualizarGastoAsync(SolicitudActualizacionGasto solicitud) =>
+        ActualizarGastoInternoAsync(solicitud, generacionEsperada: null, uidEsperado: null);
+
+    public Task<bool> ActualizarGastoSiSesionVigenteAsync(
+        SolicitudActualizacionGasto solicitud,
+        long generacionEsperada,
+        string? uidEsperado) =>
+        ActualizarGastoInternoAsync(solicitud, generacionEsperada, uidEsperado);
+
+    private async Task<bool> ActualizarGastoInternoAsync(
+        SolicitudActualizacionGasto solicitud,
+        long? generacionEsperada,
+        string? uidEsperado)
+    {
+        if (solicitud is null || string.IsNullOrWhiteSpace(solicitud.GastoId))
+        {
+            _ultimoError = "No se especificó el identificador del gasto a actualizar.";
+            return false;
+        }
+
+        try
+        {
+            _ultimoError = null;
+            string? uid;
+            if (generacionEsperada.HasValue)
+            {
+                if (!EsSesionEsperadaVigente(generacionEsperada.Value, uidEsperado))
+                {
+                    _ultimoError = "La sesión cambió o expiró antes de actualizar el gasto.";
+                    return false;
+                }
+                uid = uidEsperado;
+            }
+            else
+            {
+                uid = await ObtenerUidUsuarioActualAsync();
+            }
+
+            if (string.IsNullOrWhiteSpace(uid))
+            {
+                _ultimoError = "No se puede actualizar el gasto sin una sesión de usuario válida.";
+                return false;
+            }
+
+            string gastoId = solicitud.GastoId.Trim();
+            string descripcionLimpia = solicitud.Descripcion?.Trim() ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(descripcionLimpia))
+            {
+                _ultimoError = "La descripción del gasto es obligatoria.";
+                return false;
+            }
+
+            if (solicitud.Monto <= 0m)
+            {
+                _ultimoError = "El importe del gasto debe ser mayor a cero.";
+                return false;
+            }
+
+            if (solicitud.Monto > ImporteMaximoGasto)
+            {
+                _ultimoError = "El importe excede el límite máximo autorizado de 999,999,999.99.";
+                return false;
+            }
+
+            if (!TieneMaximoDosDecimales(solicitud.Monto))
+            {
+                _ultimoError = "El importe del gasto admite como máximo dos decimales.";
+                return false;
+            }
+
+            if (!IntentarNormalizarMoneda(solicitud.Moneda, out string monedaNormalizada, out string simboloNormalizado))
+            {
+                _ultimoError = $"La moneda '{solicitud.Moneda}' no es válida. Solo se permiten PEN y USD.";
+                return false;
+            }
+
+            string rucLimpio = solicitud.RucEmisor?.Trim() ?? string.Empty;
+            if (!string.IsNullOrEmpty(rucLimpio) && !EsRucEstructuralmenteValido(rucLimpio))
+            {
+                _ultimoError = "El RUC emisor debe contener exactamente 11 dígitos numéricos.";
+                return false;
+            }
+
+            string tipoLimpio = solicitud.TipoComprobante?.Trim() ?? string.Empty;
+            string serieLimpia = solicitud.SerieNumero?.Trim() ?? string.Empty;
+            string categoriaIdLimpia = solicitud.CategoriaGastoId?.Trim() ?? string.Empty;
+
+            var categorias = (await ObtenerCategoriasAsync()).ToList();
+            if (string.IsNullOrWhiteSpace(categoriaIdLimpia) ||
+                !categorias.Any(c => string.Equals(c.Id, categoriaIdLimpia, StringComparison.OrdinalIgnoreCase)))
+            {
+                _ultimoError = "La categoría seleccionada no es válida.";
+                return false;
+            }
+
+            var categoriaCanon = categorias.First(c =>
+                string.Equals(c.Id, categoriaIdLimpia, StringComparison.OrdinalIgnoreCase));
+
+            if (generacionEsperada.HasValue && !EsSesionEsperadaVigente(generacionEsperada.Value, uid))
+            {
+                _ultimoError = "La sesión cambió o expiró antes de confirmar la actualización del gasto.";
+                return false;
+            }
+
+            await _sqlite.EjecutarEnTransaccionAsync(tran =>
+            {
+                // 1. Validar UID y generación de sesión dentro de la transacción (H-008).
+                if (generacionEsperada.HasValue && !EsSesionEsperadaVigente(generacionEsperada.Value, uid))
+                {
+                    throw new ReglaNegocioGastoException(
+                        "La sesión cambió o expiró antes de confirmar la actualización del gasto.");
+                }
+
+                // 2. Consultar gasto actual dentro de la transacción (nunca insertar duplicados).
+                var gastoActual = tran.Find<Gasto>(gastoId);
+                if (gastoActual is null)
+                {
+                    throw new ReglaNegocioGastoException(
+                        "El gasto que intentas editar ya no existe.");
+                }
+
+                // 3. Confirmar propiedad por UID (aislamiento multiusuario).
+                if (!string.Equals(gastoActual.UsuarioId, uid, StringComparison.Ordinal))
+                {
+                    throw new ReglaNegocioGastoException(
+                        "No tiene permisos para modificar un gasto que pertenece a otro usuario.");
+                }
+
+                // 4. Verificar que el gasto sigue siendo editable (H-002).
+                if (string.Equals(gastoActual.Estado, "Aprobado", StringComparison.OrdinalIgnoreCase) ||
+                    string.Equals(gastoActual.Estado, "Rechazado", StringComparison.OrdinalIgnoreCase))
+                {
+                    throw new ReglaNegocioGastoException(
+                        $"No se puede editar un gasto en estado '{gastoActual.Estado}'.");
+                }
+
+                var relacionesExistentes = tran.Table<RendicionGasto>()
+                    .Where(rg => rg.GastoId == gastoActual.Id)
+                    .ToList();
+
+                if (relacionesExistentes.Count > 1)
+                {
+                    throw new ReglaNegocioGastoException(
+                        "El gasto presenta múltiples relaciones duplicadas en rendiciones_gastos.");
+                }
+
+                string? rendicionIdEnBd = gastoActual.RendicionId;
+                bool tieneRendicionPorCampo = !string.IsNullOrWhiteSpace(rendicionIdEnBd);
+                bool tieneRendicionPorTabla = relacionesExistentes.Count == 1;
+
+                if (tieneRendicionPorCampo != tieneRendicionPorTabla ||
+                    (tieneRendicionPorCampo && !string.Equals(rendicionIdEnBd, relacionesExistentes[0].RendicionId, StringComparison.Ordinal)))
+                {
+                    throw new ReglaNegocioGastoException(
+                        "Inconsistencia bilateral detectada entre Gasto.RendicionId y rendiciones_gastos.");
+                }
+
+                Rendicion? rendicionActualEnBd = null;
+                if (tieneRendicionPorCampo)
+                {
+                    rendicionActualEnBd = tran.Find<Rendicion>(rendicionIdEnBd!);
+                    if (rendicionActualEnBd is null ||
+                        !string.Equals(rendicionActualEnBd.UsuarioId, uid, StringComparison.Ordinal))
+                    {
+                        throw new ReglaNegocioGastoException(
+                            "La rendición asociada al gasto no existe o pertenece a otro usuario.");
+                    }
+
+                    if (EsEstadoRendicionInmutable(rendicionActualEnBd.Estado) ||
+                        !string.Equals(rendicionActualEnBd.Estado, "Borrador", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var etiquetaEstado = string.Equals(rendicionActualEnBd.Estado, "Enviada", StringComparison.OrdinalIgnoreCase)
+                            ? "Pendiente de envío"
+                            : rendicionActualEnBd.Estado;
+
+                        throw new ReglaNegocioGastoException(
+                            $"No se puede editar un gasto asociado a una rendición en estado '{etiquetaEstado}'.");
+                    }
+
+                    // GB07: bloquear cambio de moneda en gasto vinculado a rendición.
+                    string monedaGastoActualNorm = IntentarNormalizarMoneda(gastoActual.Moneda, out var mGastoAct, out _)
+                        ? mGastoAct
+                        : (gastoActual.Moneda?.Trim().ToUpperInvariant() ?? string.Empty);
+
+                    if (!string.Equals(monedaNormalizada, monedaGastoActualNorm, StringComparison.OrdinalIgnoreCase) ||
+                        !IntentarNormalizarMoneda(rendicionActualEnBd.Moneda, out string monedaRendNorm, out _) ||
+                        !string.Equals(monedaNormalizada, monedaRendNorm, StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new ReglaNegocioGastoException(
+                            "No se puede cambiar la moneda de un gasto vinculado a una rendición.");
+                    }
+                }
+
+                Comprobante? compEnBd = null;
+                if (!string.IsNullOrWhiteSpace(gastoActual.ComprobanteId))
+                {
+                    compEnBd = tran.Find<Comprobante>(gastoActual.ComprobanteId);
+                    if (compEnBd is null)
+                    {
+                        throw new ReglaNegocioGastoException(
+                            "El comprobante asociado al gasto no existe en la base de datos.");
+                    }
+                }
+
+                // 5. Comprobar concurrencia optimista (GB13 / GB23).
+                if (solicitud.InstantaneaEsperada is not null &&
+                    !CoincideInstantaneaConcurrencia(solicitud.InstantaneaEsperada, gastoActual, rendicionActualEnBd, compEnBd))
+                {
+                    throw new ReglaNegocioGastoException(
+                        "El gasto o su rendición fue modificado por otra operación. Vuelve a abrir el detalle para ver los datos actualizados.");
+                }
+
+                // 6. Actualizar únicamente campos autorizados del comprobante existente conservando Id, ruta y metadatos OCR.
+                if (compEnBd is not null)
+                {
+                    var otrosGastosConMismoComprobante = tran.Table<Gasto>()
+                        .Where(g => g.ComprobanteId == compEnBd.Id && g.Id != gastoActual.Id)
+                        .ToList();
+
+                    if (otrosGastosConMismoComprobante.Any(g => !string.Equals(g.UsuarioId, uid, StringComparison.Ordinal)))
+                    {
+                        throw new ReglaNegocioGastoException(
+                            "El comprobante está asociado a otro usuario.");
+                    }
+
+                    string monedaCompActualNorm = IntentarNormalizarMoneda(compEnBd.Moneda, out var mCompAct, out _)
+                        ? mCompAct
+                        : (compEnBd.Moneda?.Trim().ToUpperInvariant() ?? string.Empty);
+
+                    if (otrosGastosConMismoComprobante.Count > 0)
+                    {
+                        // Comprobante compartido: estrictamente inmutable.
+                        if (!string.Equals(monedaNormalizada, monedaCompActualNorm, StringComparison.OrdinalIgnoreCase))
+                        {
+                            throw new ReglaNegocioGastoException(
+                                "No se puede cambiar la moneda de un gasto cuyo comprobante está compartido con otros gastos.");
+                        }
+
+                        bool intentaAlterarComprobanteCompartido =
+                            solicitud.DescartarDesgloseTributario ||
+                            (!string.IsNullOrWhiteSpace(tipoLimpio) && !string.Equals(tipoLimpio, compEnBd.TipoComprobante ?? string.Empty, StringComparison.Ordinal)) ||
+                            !string.Equals(rucLimpio, compEnBd.RucEmisor ?? string.Empty, StringComparison.Ordinal) ||
+                            !string.Equals(serieLimpia, compEnBd.SerieNumero ?? string.Empty, StringComparison.Ordinal) ||
+                            compEnBd.Total != solicitud.Monto ||
+                            compEnBd.FechaEmision.Date != solicitud.Fecha.Date;
+
+                        if (intentaAlterarComprobanteCompartido)
+                        {
+                            throw new ReglaNegocioGastoException(
+                                "No se puede modificar un comprobante que está compartido con otros gastos.");
+                        }
+                    }
+                    else
+                    {
+                        string tipoEfectivo = !string.IsNullOrWhiteSpace(tipoLimpio)
+                            ? tipoLimpio
+                            : compEnBd.TipoComprobante;
+
+                        // Validar coherencia tributaria sin inventar ni recalcular IGV automáticamente.
+                        bool tieneDesglosePersistido = compEnBd.Subtotal != 0m || compEnBd.Igv != 0m;
+                        if (tieneDesglosePersistido && !solicitud.DescartarDesgloseTributario)
+                        {
+                            bool monedaCambiada = !string.Equals(monedaCompActualNorm, monedaNormalizada, StringComparison.OrdinalIgnoreCase);
+                            bool totalCambiado = gastoActual.Monto != solicitud.Monto || compEnBd.Total != solicitud.Monto;
+                            bool esRxH = EsTipoReciboPorHonorarios(tipoEfectivo);
+
+                            if (monedaCambiada)
+                            {
+                                throw new ReglaNegocioGastoException(
+                                    "La moneda cambió respecto al desglose tributario registrado. Confirma guardar solo el importe total.");
+                            }
+
+                            if (esRxH && compEnBd.Igv > 0m)
+                            {
+                                throw new ReglaNegocioGastoException(
+                                    "Un Recibo por Honorarios no corresponde a un IGV positivo. Confirma guardar solo el importe total.");
+                            }
+
+                            if (totalCambiado)
+                            {
+                                bool sumaExacta = compEnBd.Subtotal > 0m &&
+                                                  compEnBd.Igv > 0m &&
+                                                  (compEnBd.Subtotal + compEnBd.Igv) == solicitud.Monto;
+
+                                if (!sumaExacta)
+                                {
+                                    throw new ReglaNegocioGastoException(
+                                        "El importe total modificado no coincide con el desglose tributario registrado. Confirma guardar solo el importe total.");
+                                }
+                            }
+                            else if (esRxH && compEnBd.Subtotal > 0m && compEnBd.Subtotal != solicitud.Monto)
+                            {
+                                throw new ReglaNegocioGastoException(
+                                    "El subtotal registrado no coincide con el total del Recibo por Honorarios. Confirma guardar solo el importe total.");
+                            }
+                        }
+
+                        if (!gastoActual.OrigenScanit &&
+                            (string.IsNullOrWhiteSpace(compEnBd.RazonSocialEmisor) ||
+                             string.Equals(compEnBd.RazonSocialEmisor, gastoActual.Descripcion, StringComparison.Ordinal)))
+                        {
+                            compEnBd.RazonSocialEmisor = descripcionLimpia;
+                        }
+
+                        compEnBd.TipoComprobante = tipoEfectivo;
+                        compEnBd.RucEmisor = rucLimpio;
+                        compEnBd.SerieNumero = serieLimpia;
+                        compEnBd.FechaEmision = solicitud.Fecha;
+                        compEnBd.Moneda = monedaNormalizada;
+                        compEnBd.SimboloMoneda = simboloNormalizado;
+                        compEnBd.Total = solicitud.Monto;
+
+                        if (solicitud.DescartarDesgloseTributario)
+                        {
+                            compEnBd.Subtotal = 0m;
+                            compEnBd.Igv = 0m;
+                        }
+
+                        // Conservar intactos: compEnBd.Id, compEnBd.ImagenRuta, compEnBd.ConfianzaOcr, compEnBd.ItemsResumen.
+                        tran.Update(compEnBd);
+                    }
+                }
+
+                // 7. Actualizar únicamente campos autorizados del gasto (conservar Id, UsuarioId, Estado, RendicionId, ComprobanteId, OrigenScanit).
+                gastoActual.Descripcion = descripcionLimpia;
+                gastoActual.Monto = solicitud.Monto;
+                gastoActual.Moneda = monedaNormalizada;
+                gastoActual.SimboloMoneda = simboloNormalizado;
+                gastoActual.Fecha = solicitud.Fecha;
+                gastoActual.CategoriaGastoId = categoriaCanon.Id;
+
+                tran.Update(gastoActual);
+
+                // 8. Recalcular totales de la rendición borrador en la misma transacción.
+                if (rendicionActualEnBd is not null)
+                {
+                    var relActual = relacionesExistentes[0];
+                    relActual.Monto = gastoActual.Monto;
+                    tran.Update(relActual);
+
+                    RecalcularRendicionBorradorEnTransaccion(tran, rendicionActualEnBd, uid);
+                }
+            });
+
+            return true;
+        }
+        catch (ReglaNegocioGastoException ex)
+        {
+            _ultimoError = ex.Message;
+            System.Diagnostics.Debug.WriteLine($"[SQLITE-GASTOS-VALIDACION] {_ultimoError}");
+            return false;
+        }
+        catch (Exception ex)
+        {
+            _ultimoError = $"No se pudo actualizar el gasto en SQLite: {ex.Message}";
             System.Diagnostics.Debug.WriteLine($"[SQLITE-GASTOS] {_ultimoError}");
             return false;
         }

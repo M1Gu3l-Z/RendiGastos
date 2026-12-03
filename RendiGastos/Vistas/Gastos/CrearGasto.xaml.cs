@@ -3,10 +3,12 @@ using System.Text.RegularExpressions;
 using System.Threading;
 using Microsoft.Maui.ApplicationModel;
 using RendiGastos.Modelos.Gastos;
+using RendiGastos.Modelos.Rendiciones;
 using RendiGastos.Navegacion;
 using RendiGastos.Scanit.Modelos;
 using RendiGastos.Servicios.Autenticacion;
 using RendiGastos.Servicios.Gastos;
+using RendiGastos.Servicios.Rendiciones;
 
 namespace RendiGastos.Vistas.Gastos;
 
@@ -38,6 +40,19 @@ public partial class CrearGasto : ContentPage, IQueryAttributable
     private bool _tieneDesgloseTributarioOcr;
     private bool _igvExplicitoCeroOcr;
     private bool _subtotalExplicitoCeroOcr;
+
+    // Estado de modo edición (GASTOS-B)
+    private string? _editGastoIdPendiente;
+    private bool _esModoEdicion;
+    private Gasto? _gastoEnEdicion;
+    private Rendicion? _rendicionEnEdicion;
+    private long _edicionGeneracionSesion;
+    private string? _edicionUidSesion;
+    private bool _monedaBloqueadaPorRendicion;
+    private string? _tipoComprobanteOriginalSinLista;
+    private InstantaneaFormularioCrearGasto? _instantaneaInicialEdicion;
+    private InstantaneaConcurrenciaGasto? _instantaneaConcurrenciaEdicion;
+    private bool _permitirSalidaDirectaEdicion;
 
     private static readonly List<string> OpcionesMoneda = new()
     {
@@ -72,8 +87,25 @@ public partial class CrearGasto : ContentPage, IQueryAttributable
 
     public void ApplyQueryAttributes(IDictionary<string, object> query)
     {
-        if (query is null ||
-            !query.TryGetValue(ContextoRevisionOcrScanit.ClaveNavegacion, out var rawObj))
+        if (query is null)
+            return;
+
+        if (query.TryGetValue("editId", out var rawEditId))
+        {
+            query.Remove("editId");
+            string? idCrudo = rawEditId?.ToString()?.Trim();
+            if (!string.IsNullOrWhiteSpace(idCrudo))
+            {
+                _editGastoIdPendiente = Uri.UnescapeDataString(idCrudo);
+                // Nunca mezclar contexto de revisión Scanit con una solicitud de edición.
+                _contextoRevisionPendiente = null;
+                _contextoRecibidoInvalido = false;
+                _contextoRecibidoOtraSesion = false;
+            }
+            return;
+        }
+
+        if (!query.TryGetValue(ContextoRevisionOcrScanit.ClaveNavegacion, out var rawObj))
         {
             return;
         }
@@ -343,11 +375,44 @@ public partial class CrearGasto : ContentPage, IQueryAttributable
         _subtotalExplicitoCeroOcr = false;
     }
 
+    private void LimpiarEstadoEdicion()
+    {
+        _editGastoIdPendiente = null;
+        _esModoEdicion = false;
+        _gastoEnEdicion = null;
+        _rendicionEnEdicion = null;
+        _edicionGeneracionSesion = 0;
+        _edicionUidSesion = null;
+        _monedaBloqueadaPorRendicion = false;
+        _tipoComprobanteOriginalSinLista = null;
+        _instantaneaInicialEdicion = null;
+        _instantaneaConcurrenciaEdicion = null;
+        _permitirSalidaDirectaEdicion = false;
+    }
+
+    private void RestaurarModoCreacionVisual()
+    {
+        Title = "Nuevo Gasto";
+        LblTituloCabecera.Text = "NUEVO GASTO";
+        LblTituloFormulario.Text = "Registrar Gasto";
+        LblSubtituloFormulario.Text = "Ingresa o verifica los datos del comprobante";
+        BtnScanit.IsVisible = true;
+        BtnGuardar.Text = "Guardar Gasto";
+        BtnGuardar.IsEnabled = true;
+        BtnCancelarEdicion.IsVisible = false;
+        BannerEdicion.IsVisible = false;
+        LblAvisoMonedaBloqueada.IsVisible = false;
+        PkMoneda.IsEnabled = true;
+        LblTituloDesgloseOcr.Text = "Desglose tributario detectado por OCR";
+    }
+
     private void LimpiarFormularioYBorrador()
     {
+        LimpiarEstadoEdicion();
         LimpiarEstadoRevisionBorrador();
         _clavesContextoConsumidas.Clear();
         _navegando = false;
+        RestaurarModoCreacionVisual();
         BannerScanit.IsVisible = false;
         PanelDesgloseOcr.IsVisible = false;
         LblResumenDesgloseOcr.Text = string.Empty;
@@ -386,7 +451,6 @@ public partial class CrearGasto : ContentPage, IQueryAttributable
         {
             PkTipoComprobante.ItemsSource = TiposComprobante;
         }
-        PkTipoComprobante.SelectedIndex = 0;
 
         await CargarCategoriasAsync(generacion, uid!, cargaId);
         if (!EsCargaVigente(generacion, uid!, cargaId))
@@ -397,6 +461,27 @@ public partial class CrearGasto : ContentPage, IQueryAttributable
             }
             return;
         }
+
+        // GASTOS-B: Modo edición explícito vía ?editId=... (JAMÁS consumir BorradorScanit).
+        if (!string.IsNullOrWhiteSpace(_editGastoIdPendiente))
+        {
+            var editId = _editGastoIdPendiente;
+            _editGastoIdPendiente = null;
+            await CargarGastoParaEdicionAsync(editId, generacion, uid!, cargaId);
+            return;
+        }
+
+        if (_esModoEdicion &&
+            _gastoEnEdicion is not null &&
+            _edicionGeneracionSesion == generacion &&
+            string.Equals(_edicionUidSesion, uid, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        LimpiarEstadoEdicion();
+        RestaurarModoCreacionVisual();
+        PkTipoComprobante.SelectedIndex = 0;
 
         // Consumir borrador Scanit de forma atómica y vinculada a la sesión vigente.
         Gasto? borrador = null;
@@ -564,6 +649,192 @@ public partial class CrearGasto : ContentPage, IQueryAttributable
         }
     }
 
+    private async Task CargarGastoParaEdicionAsync(string editId, long generacion, string uid, long cargaId)
+    {
+        LimpiarEstadoEdicion();
+        LimpiarEstadoRevisionBorrador();
+        BannerScanit.IsVisible = false;
+        ErrorBorder.IsVisible = false;
+        LblError.Text = string.Empty;
+
+        try
+        {
+            var gasto = await _gastoServicio.ObtenerGastoPorIdAsync(editId);
+            if (!EsCargaVigente(generacion, uid, cargaId))
+                return;
+
+            if (gasto is null || !string.Equals(gasto.UsuarioId, uid, StringComparison.Ordinal))
+            {
+                await DisplayAlertAsync("Edición", "El gasto solicitado no está disponible para tu sesión actual.", "Aceptar");
+                if (EsCargaVigente(generacion, uid, cargaId) && Shell.Current is not null)
+                {
+                    await Shell.Current.GoToAsync("..", animate: false);
+                }
+                return;
+            }
+
+            if (string.Equals(gasto.Estado, "Aprobado", StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(gasto.Estado, "Rechazado", StringComparison.OrdinalIgnoreCase))
+            {
+                await DisplayAlertAsync("Edición no permitida", $"No se puede editar un gasto en estado '{gasto.Estado}'.", "Aceptar");
+                if (EsCargaVigente(generacion, uid, cargaId) && Shell.Current is not null)
+                {
+                    await Shell.Current.GoToAsync("..", animate: false);
+                }
+                return;
+            }
+
+            Rendicion? rendicionAsociada = null;
+            if (!string.IsNullOrWhiteSpace(gasto.RendicionId))
+            {
+                var rendicionServicio = Handler?.MauiContext?.Services.GetService<IRendicionServicio>()
+                                        ?? IPlatformApplication.Current?.Services?.GetService<IRendicionServicio>();
+                if (rendicionServicio is not null)
+                {
+                    var rendicionCandidata = await rendicionServicio.ObtenerRendicionPorIdAsync(gasto.RendicionId);
+                    if (!EsCargaVigente(generacion, uid, cargaId))
+                        return;
+
+                    if (rendicionCandidata is not null &&
+                        string.Equals(rendicionCandidata.UsuarioId, uid, StringComparison.Ordinal))
+                    {
+                        rendicionAsociada = rendicionCandidata;
+                    }
+                }
+
+                if (rendicionAsociada is null ||
+                    !string.Equals(rendicionAsociada.Estado, "Borrador", StringComparison.OrdinalIgnoreCase))
+                {
+                    string estadoTexto = rendicionAsociada is null
+                        ? "no editable"
+                        : (string.Equals(rendicionAsociada.Estado, "Enviada", StringComparison.OrdinalIgnoreCase)
+                            ? "Pendiente de envío"
+                            : rendicionAsociada.Estado);
+
+                    await DisplayAlertAsync(
+                        "Edición no permitida",
+                        $"No se puede editar un gasto asociado a una rendición en estado '{estadoTexto}'.",
+                        "Aceptar");
+                    if (EsCargaVigente(generacion, uid, cargaId) && Shell.Current is not null)
+                    {
+                        await Shell.Current.GoToAsync("..", animate: false);
+                    }
+                    return;
+                }
+            }
+
+            _esModoEdicion = true;
+            _gastoEnEdicion = gasto;
+            _rendicionEnEdicion = rendicionAsociada;
+            _edicionGeneracionSesion = generacion;
+            _edicionUidSesion = uid;
+            _permitirSalidaDirectaEdicion = false;
+
+            Title = "Editar Gasto";
+            LblTituloCabecera.Text = "EDITAR GASTO";
+            LblTituloFormulario.Text = "Editar Gasto";
+            LblSubtituloFormulario.Text = "Modifica los datos autorizados del gasto registrado";
+            BtnScanit.IsVisible = false;
+            BtnGuardar.Text = "Guardar Cambios";
+            BtnGuardar.IsEnabled = true;
+            BtnCancelarEdicion.IsVisible = true;
+            LblTituloDesgloseOcr.Text = "Desglose tributario registrado";
+
+            bool tieneMonedaNorm = TryNormalizarMonedaSoportada(gasto.Moneda, out string monedaNorm);
+            if (!tieneMonedaNorm)
+            {
+                tieneMonedaNorm = TryNormalizarMonedaSoportada(gasto.SimboloMoneda, out monedaNorm);
+            }
+
+            _monedaOriginalOcr = tieneMonedaNorm ? monedaNorm : null;
+            _montoOriginalOcr = gasto.Monto > 0m && PoliticaFinancieraGastos.TryValidarImporteTotalDecimal(gasto.Monto, out _)
+                ? gasto.Monto
+                : null;
+            _subtotalOriginalOcr = gasto.Comprobante?.Subtotal ?? 0m;
+            _igvOriginalOcr = gasto.Comprobante?.Igv ?? 0m;
+            _tieneDesgloseTributarioOcr = _subtotalOriginalOcr != 0m || _igvOriginalOcr != 0m;
+            _igvExplicitoCeroOcr = false;
+            _subtotalExplicitoCeroOcr = false;
+
+            EstablecerSeleccionMoneda(tieneMonedaNorm ? monedaNorm : null);
+
+            _monedaBloqueadaPorRendicion = !string.IsNullOrWhiteSpace(gasto.RendicionId);
+            PkMoneda.IsEnabled = !_monedaBloqueadaPorRendicion;
+            LblAvisoMonedaBloqueada.IsVisible = _monedaBloqueadaPorRendicion;
+
+            TxtDescripcion.Text = gasto.Descripcion ?? string.Empty;
+            TxtMonto.Text = gasto.Monto > 0m
+                ? (PoliticaFinancieraGastos.TryValidarImporteTotalDecimal(gasto.Monto, out _)
+                    ? gasto.Monto.ToString("0.00", CultureInfo.InvariantCulture)
+                    : gasto.Monto.ToString(CultureInfo.InvariantCulture))
+                : string.Empty;
+            DpFecha.Date = gasto.Fecha;
+            TxtRuc.Text = gasto.Comprobante?.RucEmisor ?? string.Empty;
+            TxtSerieNumero.Text = gasto.Comprobante?.SerieNumero ?? string.Empty;
+
+            string? tipoActual = gasto.Comprobante?.TipoComprobante?.Trim();
+            _tipoComprobanteOriginalSinLista = null;
+            if (!string.IsNullOrWhiteSpace(tipoActual))
+            {
+                int idxTipo = TiposComprobante.FindIndex(t =>
+                    string.Equals(t, tipoActual, StringComparison.OrdinalIgnoreCase));
+                if (idxTipo >= 0)
+                {
+                    PkTipoComprobante.SelectedIndex = idxTipo;
+                }
+                else
+                {
+                    PkTipoComprobante.SelectedIndex = -1;
+                    _tipoComprobanteOriginalSinLista = tipoActual;
+                }
+            }
+            else
+            {
+                PkTipoComprobante.SelectedIndex = -1;
+            }
+
+            if (!string.IsNullOrWhiteSpace(gasto.CategoriaGastoId) && _categorias.Count > 0)
+            {
+                int idxCat = _categorias.FindIndex(c =>
+                    string.Equals(c.Id, gasto.CategoriaGastoId, StringComparison.OrdinalIgnoreCase));
+                if (idxCat >= 0)
+                {
+                    PkCategoria.SelectedIndex = idxCat;
+                }
+            }
+
+            bool conservaComprobanteOcr = gasto.OrigenScanit || !string.IsNullOrWhiteSpace(gasto.Comprobante?.ImagenRuta);
+            if (_monedaBloqueadaPorRendicion)
+            {
+                LblBannerEdicion.Text = conservaComprobanteOcr
+                    ? "Gasto en rendición borrador · Se recalculará el total y se conserva el comprobante original."
+                    : "Gasto en rendición borrador · Al guardar se recalculará el total automáticamente.";
+            }
+            else
+            {
+                LblBannerEdicion.Text = conservaComprobanteOcr
+                    ? "Editando gasto registrado · Se conserva el comprobante original y sus datos OCR."
+                    : "Editando gasto registrado · Los cambios se guardarán sobre este mismo registro.";
+            }
+            BannerEdicion.IsVisible = true;
+
+            _instantaneaConcurrenciaEdicion = InstantaneaConcurrenciaGasto.DesdeGasto(gasto, rendicionAsociada?.Estado);
+            _instantaneaInicialEdicion = CapturarInstantaneaActual(gasto.CategoriaGastoId ?? string.Empty);
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[CREARGASTO] Error cargando gasto para edición: {ex.Message}");
+            if (EsCargaVigente(generacion, uid, cargaId))
+            {
+                await DisplayAlertAsync("Edición", "No se pudo cargar el gasto para edición. Intenta nuevamente.", "Aceptar");
+                if (Shell.Current is not null)
+                {
+                    await Shell.Current.GoToAsync("..", animate: false);
+                }
+            }
+        }
+    }
+
     private void AplicarCategoriaPreferidaUsuario(string uid)
     {
         if (!EsUidAutenticadoValido(uid))
@@ -641,6 +912,12 @@ public partial class CrearGasto : ContentPage, IQueryAttributable
             return;
         }
 
+        if (_esModoEdicion)
+        {
+            await GuardarEdicionAsync(generacion, uid!);
+            return;
+        }
+
         if (_borradorCargado is not null &&
             (_borradorGeneracionSesion != generacion ||
              !string.Equals(_borradorUidSesion, uid, StringComparison.Ordinal)))
@@ -704,6 +981,7 @@ public partial class CrearGasto : ContentPage, IQueryAttributable
 
         long operacionId = Interlocked.Increment(ref _operacionNavegacionId);
         _navegando = true;
+        BtnGuardar.IsEnabled = false;
         try
         {
             // Regla D1 / DEF-PREVAL-01 / GA-FIN-01 / D4 / REG-OCR-07:
@@ -1005,6 +1283,236 @@ public partial class CrearGasto : ContentPage, IQueryAttributable
             if (operacionId == Volatile.Read(ref _operacionNavegacionId))
             {
                 _navegando = false;
+                BtnGuardar.IsEnabled = true;
+            }
+        }
+    }
+
+    private async Task GuardarEdicionAsync(long generacion, string uid)
+    {
+        var gastoOriginal = _gastoEnEdicion;
+        if (gastoOriginal is null ||
+            string.IsNullOrWhiteSpace(gastoOriginal.Id) ||
+            _edicionGeneracionSesion != generacion ||
+            !string.Equals(_edicionUidSesion, uid, StringComparison.Ordinal) ||
+            !string.Equals(gastoOriginal.UsuarioId, uid, StringComparison.Ordinal))
+        {
+            LimpiarFormularioYBorrador();
+            MostrarError("Tu sesión cambió; vuelve a abrir el gasto desde el listado.");
+            return;
+        }
+
+        string descripcion = TxtDescripcion.Text?.Trim() ?? string.Empty;
+        if (string.IsNullOrWhiteSpace(descripcion))
+        {
+            MostrarError("Por favor ingresa una descripción o proveedor para el gasto.");
+            return;
+        }
+
+        string? monedaSeleccionada = ObtenerMonedaSeleccionada();
+        if (string.IsNullOrWhiteSpace(monedaSeleccionada))
+        {
+            MostrarError("Por favor selecciona la moneda del gasto (PEN o USD).");
+            return;
+        }
+
+        if (_monedaBloqueadaPorRendicion &&
+            !string.IsNullOrWhiteSpace(_monedaOriginalOcr) &&
+            !string.Equals(monedaSeleccionada, _monedaOriginalOcr, StringComparison.OrdinalIgnoreCase))
+        {
+            MostrarError("No se puede cambiar la moneda de un gasto vinculado a una rendición.");
+            return;
+        }
+
+        if (!TryParsearImporteMonetario(TxtMonto.Text, out decimal monto, out string errorMonto))
+        {
+            MostrarError(errorMonto);
+            return;
+        }
+
+        string ruc = TxtRuc.Text?.Trim() ?? string.Empty;
+        if (!string.IsNullOrEmpty(ruc) && !EsRucEstructuralmenteValido(ruc))
+        {
+            MostrarError("El RUC emisor debe contener exactamente 11 dígitos numéricos.");
+            return;
+        }
+
+        var categoriaSeleccionada = (_categorias.Count > 0 && PkCategoria.SelectedIndex >= 0 && PkCategoria.SelectedIndex < _categorias.Count)
+            ? _categorias[PkCategoria.SelectedIndex]
+            : new CategoriaGasto { Id = "cat_servicios", Nombre = "Servicios y Otros" };
+
+        string? tipoComprobanteSeleccionado = PkTipoComprobante.SelectedItem?.ToString();
+        if (string.IsNullOrWhiteSpace(tipoComprobanteSeleccionado))
+        {
+            tipoComprobanteSeleccionado = _tipoComprobanteOriginalSinLista;
+        }
+        if (string.IsNullOrWhiteSpace(tipoComprobanteSeleccionado))
+        {
+            MostrarError("Por favor selecciona el tipo de comprobante antes de guardar.");
+            return;
+        }
+
+        string tipoComprobante = tipoComprobanteSeleccionado;
+        string serieNumero = TxtSerieNumero.Text?.Trim() ?? string.Empty;
+        DateTime fechaSeleccionada = DpFecha.Date ?? DateTime.Today;
+
+        var instantaneaConfirmacion = new InstantaneaFormularioCrearGasto(
+            Descripcion: descripcion,
+            TextoMonto: TxtMonto.Text?.Trim() ?? string.Empty,
+            Moneda: monedaSeleccionada,
+            TipoComprobante: tipoComprobante,
+            Ruc: ruc,
+            SerieNumero: serieNumero,
+            Fecha: fechaSeleccionada.Date,
+            CategoriaId: categoriaSeleccionada.Id,
+            ComprobanteId: gastoOriginal.ComprobanteId ?? string.Empty);
+
+        long operacionId = Interlocked.Increment(ref _operacionNavegacionId);
+        _navegando = true;
+        BtnGuardar.IsEnabled = false;
+        try
+        {
+            bool descartarDesgloseTributario = false;
+            if (_tieneDesgloseTributarioOcr)
+            {
+                bool esReciboHonorarios = PoliticaFinancieraGastos.EsReciboPorHonorarios(tipoComprobante);
+                bool monedaCambiada = _monedaOriginalOcr is not null &&
+                                      !string.Equals(monedaSeleccionada, _monedaOriginalOcr, StringComparison.OrdinalIgnoreCase);
+                bool totalCambiado = _montoOriginalOcr.HasValue && monto != _montoOriginalOcr.Value;
+                bool afectaCoherenciaTributaria =
+                    totalCambiado ||
+                    monedaCambiada ||
+                    (esReciboHonorarios && (_igvOriginalOcr > 0m || (_subtotalOriginalOcr > 0m && _subtotalOriginalOcr != monto)));
+
+                if (afectaCoherenciaTributaria)
+                {
+                    bool tieneConceptosNoRepresentables = PoliticaFinancieraGastos.ContieneConceptosAdicionalesNoRepresentables(
+                        gastoOriginal.Comprobante?.ItemsResumen);
+
+                    var clasificacion = PoliticaFinancieraGastos.ClasificarDesgloseFinanciero(
+                        total: monto,
+                        subtotalOcr: _subtotalOriginalOcr,
+                        igvOcr: _igvOriginalOcr,
+                        esReciboHonorarios: esReciboHonorarios,
+                        montoOriginalOcr: _montoOriginalOcr,
+                        monedaCambiadaDesdeOcr: monedaCambiada,
+                        tieneConceptosNoRepresentables: tieneConceptosNoRepresentables);
+
+                    if (clasificacion.RequiereRevision)
+                    {
+                        bool guardarSoloTotal = await DisplayAlertAsync(
+                            PoliticaFinancieraGastos.TituloConfirmacionDesglose,
+                            PoliticaFinancieraGastos.MensajeConfirmacionDesglose,
+                            PoliticaFinancieraGastos.AccionGuardarSoloTotal,
+                            PoliticaFinancieraGastos.AccionVolverARevisar);
+
+                        if (operacionId != Volatile.Read(ref _operacionNavegacionId) ||
+                            !EsSesionVigente(generacion, uid) ||
+                            !_esModoEdicion ||
+                            !ReferenceEquals(_gastoEnEdicion, gastoOriginal) ||
+                            _edicionGeneracionSesion != generacion ||
+                            !string.Equals(_edicionUidSesion, uid, StringComparison.Ordinal) ||
+                            !instantaneaConfirmacion.CoincideCon(CapturarInstantaneaActual(categoriaSeleccionada.Id)))
+                        {
+                            if (!EsSesionVigente(generacion, uid))
+                            {
+                                LimpiarFormularioYBorrador();
+                            }
+                            return;
+                        }
+
+                        if (!guardarSoloTotal)
+                            return;
+
+                        descartarDesgloseTributario = true;
+                    }
+                }
+            }
+
+            if (operacionId != Volatile.Read(ref _operacionNavegacionId) ||
+                !EsSesionVigente(generacion, uid) ||
+                !_esModoEdicion ||
+                !ReferenceEquals(_gastoEnEdicion, gastoOriginal) ||
+                !instantaneaConfirmacion.CoincideCon(CapturarInstantaneaActual(categoriaSeleccionada.Id)))
+            {
+                if (!EsSesionVigente(generacion, uid))
+                {
+                    LimpiarFormularioYBorrador();
+                }
+                return;
+            }
+
+            if (_gastoServicio is not GastoServicio gastoServicioConcreto)
+            {
+                MostrarError("No se encontró el servicio de actualización segura de gastos.");
+                return;
+            }
+
+            var solicitud = new SolicitudActualizacionGasto(
+                GastoId: gastoOriginal.Id,
+                Descripcion: descripcion,
+                Monto: monto,
+                Moneda: monedaSeleccionada,
+                Fecha: fechaSeleccionada,
+                CategoriaGastoId: categoriaSeleccionada.Id,
+                TipoComprobante: tipoComprobante,
+                RucEmisor: ruc,
+                SerieNumero: serieNumero,
+                DescartarDesgloseTributario: descartarDesgloseTributario,
+                InstantaneaEsperada: _instantaneaConcurrenciaEdicion);
+
+            bool actualizado = await gastoServicioConcreto.ActualizarGastoSiSesionVigenteAsync(solicitud, generacion, uid);
+            var errorGuardado = _gastoServicio.UltimoError;
+
+            if (!EsSesionVigente(generacion, uid))
+            {
+                LimpiarFormularioYBorrador();
+                return;
+            }
+
+            if (actualizado)
+            {
+                _permitirSalidaDirectaEdicion = true;
+                LimpiarEstadoEdicion();
+
+                await DisplayAlertAsync("Éxito", "Gasto actualizado correctamente.", "Aceptar");
+                if (!EsSesionVigente(generacion, uid))
+                {
+                    LimpiarFormularioYBorrador();
+                    return;
+                }
+
+                await Task.Delay(80);
+                if (EsSesionVigente(generacion, uid) && Shell.Current is not null)
+                {
+                    await Shell.Current.GoToAsync("..", animate: false);
+                }
+            }
+            else
+            {
+                var mensajeError = errorGuardado ?? "No se pudo actualizar el gasto. Intenta nuevamente.";
+                if (mensajeError.Contains("401", StringComparison.OrdinalIgnoreCase) ||
+                    mensajeError.Contains("sesión", StringComparison.OrdinalIgnoreCase))
+                {
+                    mensajeError = "Tu sesión expiró, inicia sesión de nuevo.";
+                }
+                MostrarError(mensajeError);
+            }
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[CREARGASTO] Error actualizando gasto: {ex.Message}");
+            if (EsSesionVigente(generacion, uid))
+            {
+                MostrarError("No se pudo actualizar el gasto. Intenta nuevamente.");
+            }
+        }
+        finally
+        {
+            if (operacionId == Volatile.Read(ref _operacionNavegacionId))
+            {
+                _navegando = false;
+                BtnGuardar.IsEnabled = true;
             }
         }
     }
@@ -1015,16 +1523,111 @@ public partial class CrearGasto : ContentPage, IQueryAttributable
             ? _categorias[PkCategoria.SelectedIndex].Id
             : categoriaIdRespaldo;
 
+        string tipoActual = PkTipoComprobante.SelectedItem?.ToString()
+                            ?? (_esModoEdicion ? (_tipoComprobanteOriginalSinLista ?? string.Empty) : string.Empty);
+
+        string comprobanteIdActual = _esModoEdicion
+            ? (_gastoEnEdicion?.ComprobanteId ?? string.Empty)
+            : (_borradorCargado?.Comprobante?.Id ?? string.Empty);
+
         return new InstantaneaFormularioCrearGasto(
             Descripcion: TxtDescripcion.Text?.Trim() ?? string.Empty,
             TextoMonto: TxtMonto.Text?.Trim() ?? string.Empty,
             Moneda: ObtenerMonedaSeleccionada() ?? string.Empty,
-            TipoComprobante: PkTipoComprobante.SelectedItem?.ToString() ?? string.Empty,
+            TipoComprobante: tipoActual,
             Ruc: TxtRuc.Text?.Trim() ?? string.Empty,
             SerieNumero: TxtSerieNumero.Text?.Trim() ?? string.Empty,
             Fecha: (DpFecha.Date ?? DateTime.Today).Date,
             CategoriaId: categoriaActualId,
-            ComprobanteId: _borradorCargado?.Comprobante?.Id ?? string.Empty);
+            ComprobanteId: comprobanteIdActual);
+    }
+
+    private bool TieneCambiosSinGuardarEdicion()
+    {
+        if (!_esModoEdicion || !_instantaneaInicialEdicion.HasValue || _gastoEnEdicion is null)
+            return false;
+
+        var actual = CapturarInstantaneaActual(_gastoEnEdicion.CategoriaGastoId ?? string.Empty);
+        return !_instantaneaInicialEdicion.Value.CoincideCon(actual);
+    }
+
+    private async Task ConfirmarYSalirEdicionAsync()
+    {
+        if (_navegando)
+            return;
+
+        if (!_esModoEdicion || _permitirSalidaDirectaEdicion || !TieneCambiosSinGuardarEdicion())
+        {
+            if (_esModoEdicion)
+            {
+                _permitirSalidaDirectaEdicion = true;
+                LimpiarEstadoEdicion();
+            }
+            await NavegarSeguroAsync("..", conRetrasoBreve: true);
+            return;
+        }
+
+        var (generacion, uid) = ObtenerInstantaneaSesion();
+        if (!EsSesionVigente(generacion, uid))
+        {
+            LimpiarFormularioYBorrador();
+            return;
+        }
+
+        long operacionId = Interlocked.Increment(ref _operacionNavegacionId);
+        _navegando = true;
+        try
+        {
+            bool descartar = await DisplayAlertAsync(
+                "Descartar cambios",
+                "Tienes cambios sin guardar. ¿Deseas salir sin guardar?",
+                "Descartar",
+                "Seguir editando");
+
+            if (operacionId != Volatile.Read(ref _operacionNavegacionId) ||
+                !EsSesionVigente(generacion, uid))
+            {
+                if (!EsSesionVigente(generacion, uid))
+                {
+                    LimpiarFormularioYBorrador();
+                }
+                return;
+            }
+
+            if (!descartar)
+                return;
+
+            _permitirSalidaDirectaEdicion = true;
+            LimpiarEstadoEdicion();
+
+            await Task.Delay(50);
+            if (EsSesionVigente(generacion, uid) && Shell.Current is not null)
+            {
+                await Shell.Current.GoToAsync("..", animate: false);
+            }
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[CREARGASTO] Error al confirmar cancelación de edición: {ex.Message}");
+        }
+        finally
+        {
+            if (operacionId == Volatile.Read(ref _operacionNavegacionId))
+            {
+                _navegando = false;
+            }
+        }
+    }
+
+    protected override bool OnBackButtonPressed()
+    {
+        if (_esModoEdicion && !_permitirSalidaDirectaEdicion && TieneCambiosSinGuardarEdicion())
+        {
+            MainThread.BeginInvokeOnMainThread(async () => await ConfirmarYSalirEdicionAsync());
+            return true;
+        }
+
+        return base.OnBackButtonPressed();
     }
 
     private void MostrarError(string mensaje)
@@ -1083,11 +1686,20 @@ public partial class CrearGasto : ContentPage, IQueryAttributable
 
     private async void OnIrAScanitClicked(object? sender, EventArgs e)
     {
+        if (_esModoEdicion)
+            return;
+
         await NavegarSeguroAsync(Rutas.RutaScanit);
     }
 
     private async void OnVolverClicked(object? sender, EventArgs e)
     {
+        if (_esModoEdicion)
+        {
+            await ConfirmarYSalirEdicionAsync();
+            return;
+        }
+
         await NavegarSeguroAsync("..", conRetrasoBreve: true);
     }
 }

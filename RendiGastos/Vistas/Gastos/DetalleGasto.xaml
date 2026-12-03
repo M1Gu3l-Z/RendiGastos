@@ -41,21 +41,37 @@
                            TextColor="#5C768D" />
                 </VerticalStackLayout>
 
-                <Button x:Name="BtnEliminar"
-                        Grid.Column="2"
-                        Text="🗑"
-                        Clicked="OnEliminarClicked"
-                        IsVisible="False"
-                        BackgroundColor="#FEE2E2"
-                        TextColor="#991B1B"
-                        BorderColor="Transparent"
-                        BorderWidth="0"
-                        FontSize="15"
-                        FontAttributes="Bold"
-                        WidthRequest="42"
-                        HeightRequest="42"
-                        CornerRadius="12"
-                        Padding="0" />
+                <HorizontalStackLayout Grid.Column="2" Spacing="8" VerticalOptions="Center">
+                    <Button x:Name="BtnEditar"
+                            Text="✎"
+                            Clicked="OnEditarClicked"
+                            IsVisible="False"
+                            BackgroundColor="#EAF5FB"
+                            TextColor="#124B63"
+                            BorderColor="#1686A3"
+                            BorderWidth="1"
+                            FontSize="16"
+                            FontAttributes="Bold"
+                            WidthRequest="42"
+                            HeightRequest="42"
+                            CornerRadius="12"
+                            Padding="0" />
+
+                    <Button x:Name="BtnEliminar"
+                            Text="🗑"
+                            Clicked="OnEliminarClicked"
+                            IsVisible="False"
+                            BackgroundColor="#FEE2E2"
+                            TextColor="#991B1B"
+                            BorderColor="Transparent"
+                            BorderWidth="0"
+                            FontSize="15"
+                            FontAttributes="Bold"
+                            WidthRequest="42"
+                            HeightRequest="42"
+                            CornerRadius="12"
+                            Padding="0" />
+                </HorizontalStackLayout>
             </Grid>
         </Border>
 

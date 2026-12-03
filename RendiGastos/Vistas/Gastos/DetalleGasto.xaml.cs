@@ -2,6 +2,7 @@ using System.Threading;
 using Microsoft.Maui.ApplicationModel;
 using RendiGastos.Modelos.Gastos;
 using RendiGastos.Modelos.Rendiciones;
+using RendiGastos.Navegacion;
 using RendiGastos.Servicios.Autenticacion;
 using RendiGastos.Servicios.Gastos;
 using RendiGastos.Servicios.Rendiciones;
@@ -18,6 +19,7 @@ public partial class DetalleGasto : ContentPage
     private string? _uidSesionActual;
     private long _gastoActualGeneracion;
     private string? _gastoActualUid;
+    private bool _gastoActualEditable;
     private long _solicitudCargaId;
     private long _operacionAccionId;
     private bool _ocupado;
@@ -132,8 +134,10 @@ public partial class DetalleGasto : ContentPage
         _gastoActual = null;
         _gastoActualGeneracion = 0;
         _gastoActualUid = null;
+        _gastoActualEditable = false;
         _ocupado = false;
         _navegando = false;
+        BtnEditar.IsVisible = false;
         BtnEliminar.IsVisible = false;
         CardPrincipal.IsVisible = false;
         CardDetalles.IsVisible = false;
@@ -371,16 +375,18 @@ public partial class DetalleGasto : ContentPage
                 SeccionItemsResumen.IsVisible = false;
             }
 
-            bool puedeEliminar = !string.Equals(gasto.Estado, "Aprobado", StringComparison.OrdinalIgnoreCase) &&
-                                 !string.Equals(gasto.Estado, "Rechazado", StringComparison.OrdinalIgnoreCase);
+            bool puedeEditarOEliminar = !string.Equals(gasto.Estado, "Aprobado", StringComparison.OrdinalIgnoreCase) &&
+                                        !string.Equals(gasto.Estado, "Rechazado", StringComparison.OrdinalIgnoreCase);
 
-            if (puedeEliminar && !string.IsNullOrWhiteSpace(gasto.RendicionId))
+            if (puedeEditarOEliminar && !string.IsNullOrWhiteSpace(gasto.RendicionId))
             {
-                puedeEliminar = rendicionAsociada is not null &&
-                                string.Equals(rendicionAsociada.Estado, "Borrador", StringComparison.OrdinalIgnoreCase);
+                puedeEditarOEliminar = rendicionAsociada is not null &&
+                                       string.Equals(rendicionAsociada.Estado, "Borrador", StringComparison.OrdinalIgnoreCase);
             }
 
-            BtnEliminar.IsVisible = puedeEliminar;
+            _gastoActualEditable = puedeEditarOEliminar;
+            BtnEditar.IsVisible = puedeEditarOEliminar;
+            BtnEliminar.IsVisible = puedeEditarOEliminar;
             CardPrincipal.IsVisible = true;
             CardDetalles.IsVisible = true;
             BorderNoEncontrado.IsVisible = false;
@@ -423,6 +429,45 @@ public partial class DetalleGasto : ContentPage
             BorderEstado.BackgroundColor = Color.FromArgb("#FEF3C7");
             BorderEstado.Stroke = Color.FromArgb("#F59E0B");
             LblEstado.TextColor = Color.FromArgb("#B45309");
+        }
+    }
+
+    private async void OnEditarClicked(object? sender, EventArgs e)
+    {
+        if (_ocupado || _navegando || !_gastoActualEditable || Shell.Current is null)
+            return;
+
+        var gasto = _gastoActual;
+        var generacion = _gastoActualGeneracion;
+        var uid = _gastoActualUid;
+        if (gasto is null ||
+            string.IsNullOrWhiteSpace(gasto.Id) ||
+            !EsSesionVigente(generacion, uid) ||
+            !string.Equals(gasto.UsuarioId, uid, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        long accionId = Interlocked.Increment(ref _operacionAccionId);
+        _navegando = true;
+        try
+        {
+            await Shell.Current.GoToAsync($"{Rutas.CrearGasto}?editId={Uri.EscapeDataString(gasto.Id)}", animate: false);
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[DETALLEGASTO] Error al abrir edición: {ex.Message}");
+            if (accionId == Volatile.Read(ref _operacionAccionId) && EsSesionVigente(generacion, uid))
+            {
+                await DisplayAlertAsync("Edición", "No se pudo abrir la pantalla de edición. Intenta nuevamente.", "Aceptar");
+            }
+        }
+        finally
+        {
+            if (accionId == Volatile.Read(ref _operacionAccionId))
+            {
+                _navegando = false;
+            }
         }
     }
 
