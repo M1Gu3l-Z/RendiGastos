@@ -1,50 +1,19 @@
 using System.Threading;
 using Microsoft.Maui.ApplicationModel;
 using Microsoft.Maui.Controls.Shapes;
-using Microsoft.Maui.Storage;
 using RendiGastos.Modelos.Gastos;
 using RendiGastos.Navegacion;
 using RendiGastos.Servicios.Autenticacion;
+using RendiGastos.Servicios.Gastos;
 using RendiGastos.Servicios.Rendiciones;
-using Path = System.IO.Path;
-#if WINDOWS
-using System.Runtime.InteropServices.WindowsRuntime;
-using Windows.Graphics.Imaging;
-using Windows.Storage.Streams;
-#endif
+using RendiGastos.Vistas.Gastos;
 
 namespace RendiGastos.Vistas.Rendiciones;
 
 [QueryProperty(nameof(RendicionId), "id")]
 public partial class DetalleRendicion : ContentPage
 {
-    private const long TamanoMaximoComprobanteBytes = 16L * 1024L * 1024L;
-    private const int TamanoMinimoComprobanteBytes = 12;
-    private const string MensajeErrorComprobante = "No se pudo visualizar el comprobante.";
-
-    private static readonly HashSet<string> ExtensionesImagenPermitidas = new(StringComparer.OrdinalIgnoreCase)
-    {
-        ".jpg",
-        ".jpeg",
-        ".png",
-        ".webp",
-        ".bmp"
-    };
-
-    private static readonly string[] SubdirectoriosCachePermitidos =
-    [
-        "scanit_captures",
-        "scanit_preprocessed",
-        "scanit_mlkit_pages",
-        "scanit_visionkit_pages"
-    ];
-
-    private static readonly string[] SubdirectoriosAppDataPermitidos =
-    [
-        "comprobantes",
-        "scanit_captures",
-        "scanit_preprocessed"
-    ];
+    private const string MensajeErrorComprobante = "No se pudo abrir el comprobante solicitado.";
 
     private readonly IRendicionServicio _rendicionServicio;
     private AutenticacionServicio? _authSuscrito;
@@ -54,10 +23,8 @@ public partial class DetalleRendicion : ContentPage
     private long _detalleGeneracion;
     private string? _detalleUid;
     private long _solicitudCargaId;
-    private long _solicitudComprobanteId;
     private bool _ocupado;
     private bool _navegando;
-    private bool _cargandoComprobante;
 
     public string? RendicionId { get; set; }
 
@@ -141,7 +108,6 @@ public partial class DetalleRendicion : ContentPage
     private void OnSesionCambiada()
     {
         Interlocked.Increment(ref _solicitudCargaId);
-        Interlocked.Increment(ref _solicitudComprobanteId);
         MainThread.BeginInvokeOnMainThread(() =>
         {
             var (generacion, uid) = ObtenerInstantaneaSesion();
@@ -158,17 +124,12 @@ public partial class DetalleRendicion : ContentPage
 
     private void LimpiarDetalleActual(bool mostrarNoEncontrado, string? titulo = null, string? mensaje = null)
     {
-        Interlocked.Increment(ref _solicitudComprobanteId);
         _detalleActual = null;
         _detalleGeneracion = 0;
         _detalleUid = null;
         _ocupado = false;
         _navegando = false;
-        _cargandoComprobante = false;
 
-        OverlayComprobante.IsVisible = false;
-        ImgComprobanteOverlay.Source = null;
-        LblTituloComprobanteOverlay.Text = "Comprobante";
         PanelCargando.IsVisible = false;
         PanelContenido.IsVisible = false;
         CardAccionesBorrador.IsVisible = false;
@@ -228,7 +189,6 @@ public partial class DetalleRendicion : ContentPage
         _navegando = false;
 
         var solicitudId = Interlocked.Increment(ref _solicitudCargaId);
-        Interlocked.Increment(ref _solicitudComprobanteId);
         var (generacion, uid) = ObtenerInstantaneaSesion();
         if (!EsSesionVigente(generacion, uid))
         {
@@ -439,6 +399,8 @@ public partial class DetalleRendicion : ContentPage
             return;
         }
 
+        var almacenamiento = ObtenerAlmacenamientoComprobantes();
+
         foreach (var gasto in gastos)
         {
             string monedaGasto = NormalizarMoneda(gasto.Moneda);
@@ -453,7 +415,28 @@ public partial class DetalleRendicion : ContentPage
                 infoComp = $"{infoComp} · {gasto.Comprobante.SerieNumero}";
             }
 
-            bool tieneImagenDisponible = TryResolverRutaComprobantePermitida(gasto.Comprobante?.ImagenRuta, out _);
+            var evaluacionImagen = VisorComprobanteSeguridad.EvaluarAccesoComprobante(
+                gasto,
+                _detalleUid,
+                gasto.Comprobante?.Id,
+                almacenamiento);
+
+            bool mostrarBotonComprobante =
+                evaluacionImagen.Estado == EstadoAccesoComprobante.Autorizado ||
+                evaluacionImagen.Estado == EstadoAccesoComprobante.ArchivoInexistente ||
+                evaluacionImagen.Estado == EstadoAccesoComprobante.ArchivoDanado;
+
+            string etiquetaImagen = evaluacionImagen.Estado switch
+            {
+                EstadoAccesoComprobante.Autorizado => $"{infoComp} · Imagen disponible",
+                EstadoAccesoComprobante.ArchivoInexistente => $"{infoComp} · Imagen no disponible",
+                EstadoAccesoComprobante.ArchivoDanado => $"{infoComp} · Imagen dañada",
+                _ => $"{infoComp} · Sin imagen"
+            };
+
+            string colorEtiquetaImagen = evaluacionImagen.Estado == EstadoAccesoComprobante.Autorizado
+                ? "#124B63"
+                : "#7E93A1";
 
             var card = new Border
             {
@@ -519,9 +502,9 @@ public partial class DetalleRendicion : ContentPage
 
             var lblComp = new Label
             {
-                Text = tieneImagenDisponible ? $"{infoComp} · Imagen disponible" : $"{infoComp} · Sin imagen local",
+                Text = etiquetaImagen,
                 FontSize = 11,
-                TextColor = Color.FromArgb(tieneImagenDisponible ? "#124B63" : "#7E93A1"),
+                TextColor = Color.FromArgb(colorEtiquetaImagen),
                 VerticalOptions = LayoutOptions.Center,
                 LineBreakMode = LineBreakMode.TailTruncation
             };
@@ -539,11 +522,11 @@ public partial class DetalleRendicion : ContentPage
                 ? gasto.Comprobante.Id
                 : gasto.ComprobanteId;
 
-            if (tieneImagenDisponible)
+            if (mostrarBotonComprobante)
             {
                 var btnImg = new Button
                 {
-                    Text = "Ver imagen",
+                    Text = "Ver comprobante",
                     BackgroundColor = Color.FromArgb("#EAF5FB"),
                     TextColor = Color.FromArgb("#124B63"),
                     BorderColor = Color.FromArgb("#1686A3"),
@@ -554,7 +537,7 @@ public partial class DetalleRendicion : ContentPage
                     CornerRadius = 8,
                     Padding = new Thickness(8, 0)
                 };
-                btnImg.Clicked += async (_, _) => await MostrarImagenComprobanteAsync(gastoIdCapturado, comprobanteIdCapturado);
+                btnImg.Clicked += async (_, _) => await AbrirVisorComprobanteAsync(gastoIdCapturado, comprobanteIdCapturado);
                 accionesFila.Children.Add(btnImg);
             }
 
@@ -587,422 +570,19 @@ public partial class DetalleRendicion : ContentPage
         }
     }
 
-    private static IReadOnlyList<string> ObtenerDirectoriosComprobantesPermitidos()
+    private AlmacenamientoComprobantesServicio ObtenerAlmacenamientoComprobantes()
     {
-        var directorios = new List<string>(SubdirectoriosCachePermitidos.Length + SubdirectoriosAppDataPermitidos.Length);
-
-        try
-        {
-            var cacheDir = FileSystem.CacheDirectory;
-            if (!string.IsNullOrWhiteSpace(cacheDir))
-            {
-                foreach (var sub in SubdirectoriosCachePermitidos)
-                {
-                    directorios.Add(Path.Combine(cacheDir, sub));
-                }
-            }
-        }
-        catch
-        {
-            // Ignorar si la plataforma no expone CacheDirectory en este contexto.
-        }
-
-        try
-        {
-            var appDataDir = FileSystem.AppDataDirectory;
-            if (!string.IsNullOrWhiteSpace(appDataDir))
-            {
-                foreach (var sub in SubdirectoriosAppDataPermitidos)
-                {
-                    directorios.Add(Path.Combine(appDataDir, sub));
-                }
-            }
-        }
-        catch
-        {
-            // Ignorar si la plataforma no expone AppDataDirectory en este contexto.
-        }
-
-        return directorios;
+        return Handler?.MauiContext?.Services.GetService<AlmacenamientoComprobantesServicio>()
+               ?? IPlatformApplication.Current?.Services?.GetService<AlmacenamientoComprobantesServicio>()
+               ?? new AlmacenamientoComprobantesServicio();
     }
 
-    private static bool TryResolverRutaComprobantePermitida(string? rutaCruda, out string rutaCanonizada)
+    private async Task AbrirVisorComprobanteAsync(string gastoId, string? comprobanteId)
     {
-        return TryResolverRutaComprobantePermitida(rutaCruda, ObtenerDirectoriosComprobantesPermitidos(), out rutaCanonizada);
-    }
-
-    private static bool TryResolverRutaComprobantePermitida(
-        string? rutaCruda,
-        IReadOnlyList<string> directoriosAutorizados,
-        out string rutaCanonizada)
-    {
-        rutaCanonizada = string.Empty;
-
-        if (string.IsNullOrWhiteSpace(rutaCruda) || directoriosAutorizados is null || directoriosAutorizados.Count == 0)
-            return false;
-
-        var rutaLimpia = rutaCruda.Trim();
-        if (rutaLimpia.Length == 0 ||
-            rutaLimpia.IndexOf('\0') >= 0 ||
-            rutaLimpia.IndexOfAny(Path.GetInvalidPathChars()) >= 0)
-        {
-            return false;
-        }
-
-        // Rechazar rutas UNC, prefijos de dispositivo Windows (\\?\, \\.\, \??\) o esquemas URI
-        if (rutaLimpia.StartsWith(@"\\", StringComparison.Ordinal) ||
-            rutaLimpia.StartsWith("//", StringComparison.Ordinal) ||
-            rutaLimpia.StartsWith(@"\??\", StringComparison.Ordinal))
-        {
-            return false;
-        }
-
-        if (rutaLimpia.Contains("://", StringComparison.Ordinal))
-            return false;
-
-        // En Windows rechazar Alternate Data Streams (':' fuera de la unidad C:) y puntos/espacios finales
-        if (OperatingSystem.IsWindows())
-        {
-            int indicePrimerDosPuntos = rutaLimpia.IndexOf(':');
-            if (indicePrimerDosPuntos >= 0)
-            {
-                bool esUnidadValida = indicePrimerDosPuntos == 1 && char.IsLetter(rutaLimpia[0]);
-                bool tieneOtroDosPuntos = rutaLimpia.IndexOf(':', indicePrimerDosPuntos + 1) >= 0;
-                if (!esUnidadValida || tieneOtroDosPuntos)
-                    return false;
-            }
-        }
-        else if (rutaLimpia.Contains(':', StringComparison.Ordinal))
-        {
-            return false;
-        }
-
-        if (!Path.IsPathFullyQualified(rutaLimpia) || ContieneSegmentosNoPermitidos(rutaLimpia))
-            return false;
-
-        string candidatoCanonico;
-        try
-        {
-            candidatoCanonico = Path.GetFullPath(rutaLimpia);
-        }
-        catch
-        {
-            return false;
-        }
-
-        if (string.IsNullOrWhiteSpace(candidatoCanonico))
-            return false;
-
-        var nombreArchivo = Path.GetFileName(candidatoCanonico);
-        if (string.IsNullOrWhiteSpace(nombreArchivo) ||
-            nombreArchivo.EndsWith('.') ||
-            nombreArchivo.EndsWith(' ') ||
-            nombreArchivo.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0)
-        {
-            return false;
-        }
-
-        var extension = Path.GetExtension(candidatoCanonico);
-        if (string.IsNullOrWhiteSpace(extension) || !ExtensionesImagenPermitidas.Contains(extension))
-            return false;
-
-        var comparacion = OperatingSystem.IsWindows()
-            ? StringComparison.OrdinalIgnoreCase
-            : StringComparison.Ordinal;
-
-        foreach (var directorio in directoriosAutorizados)
-        {
-            if (string.IsNullOrWhiteSpace(directorio))
-                continue;
-
-            string dirCanonico;
-            try
-            {
-                dirCanonico = Path.GetFullPath(directorio)
-                    .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-            }
-            catch
-            {
-                continue;
-            }
-
-            if (string.IsNullOrWhiteSpace(dirCanonico))
-                continue;
-
-            string prefijoAutorizado = dirCanonico + Path.DirectorySeparatorChar;
-            if (candidatoCanonico.Length <= prefijoAutorizado.Length ||
-                !candidatoCanonico.StartsWith(prefijoAutorizado, comparacion))
-            {
-                continue;
-            }
-
-            if (!VerificarSinRedireccionEnComponentes(dirCanonico, candidatoCanonico))
-                return false;
-
-            rutaCanonizada = candidatoCanonico;
-            return true;
-        }
-
-        return false;
-    }
-
-    private static bool ContieneSegmentosNoPermitidos(string ruta)
-    {
-        var segmentos = ruta.Split([Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar], StringSplitOptions.None);
-        foreach (var segmento in segmentos)
-        {
-            if (segmento == ".." || segmento == ".")
-                return true;
-        }
-
-        return false;
-    }
-
-    private static bool VerificarSinRedireccionEnComponentes(string directorioAutorizadoCanonico, string rutaArchivoCanonizada)
-    {
-        try
-        {
-            var dirBaseInfo = new DirectoryInfo(directorioAutorizadoCanonico);
-            if (!dirBaseInfo.Exists || EsEnlaceOReparsePoint(dirBaseInfo))
-                return false;
-
-            string rutaRelativa = rutaArchivoCanonizada[(directorioAutorizadoCanonico.Length + 1)..];
-            if (string.IsNullOrWhiteSpace(rutaRelativa))
-                return false;
-
-            var segmentos = rutaRelativa.Split(
-                [Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar],
-                StringSplitOptions.RemoveEmptyEntries);
-
-            if (segmentos.Length == 0)
-                return false;
-
-            string rutaActual = directorioAutorizadoCanonico;
-            for (int i = 0; i < segmentos.Length - 1; i++)
-            {
-                rutaActual = Path.Combine(rutaActual, segmentos[i]);
-                var dirIntermedio = new DirectoryInfo(rutaActual);
-                if (!dirIntermedio.Exists || EsEnlaceOReparsePoint(dirIntermedio))
-                    return false;
-            }
-
-            var archivoInfo = new FileInfo(rutaArchivoCanonizada);
-            if (!archivoInfo.Exists)
-                return false;
-
-            var atributos = archivoInfo.Attributes;
-            if ((atributos & FileAttributes.Directory) != 0 ||
-                (atributos & FileAttributes.Device) != 0)
-            {
-                return false;
-            }
-
-            if (EsEnlaceOReparsePoint(archivoInfo))
-                return false;
-
-            return archivoInfo.Length >= TamanoMinimoComprobanteBytes &&
-                   archivoInfo.Length <= TamanoMaximoComprobanteBytes;
-        }
-        catch
-        {
-            return false;
-        }
-    }
-
-    private static bool EsEnlaceOReparsePoint(FileSystemInfo info)
-    {
-        try
-        {
-            if (!info.Exists)
-                return true;
-
-            if ((info.Attributes & FileAttributes.ReparsePoint) != 0)
-                return true;
-
-            if (!string.IsNullOrEmpty(info.LinkTarget))
-                return true;
-
-            var destinoFinal = info.ResolveLinkTarget(returnFinalTarget: true);
-            if (destinoFinal is not null)
-                return true;
-
-            return false;
-        }
-        catch
-        {
-            return true;
-        }
-    }
-
-    private static bool TieneFirmaImagenValida(byte[] bytes)
-    {
-        if (bytes is null || bytes.Length < TamanoMinimoComprobanteBytes)
-            return false;
-
-        // JPEG: FF D8 FF
-        if (bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF)
-            return true;
-
-        // PNG: 89 50 4E 47 0D 0A 1A 0A + longitud/tipo IHDR
-        if (bytes.Length >= 24 &&
-            bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47 &&
-            bytes[4] == 0x0D && bytes[5] == 0x0A && bytes[6] == 0x1A && bytes[7] == 0x0A &&
-            bytes[12] == (byte)'I' && bytes[13] == (byte)'H' && bytes[14] == (byte)'D' && bytes[15] == (byte)'R')
-        {
-            return true;
-        }
-
-        // WEBP: RIFF....WEBP
-        if (bytes[0] == (byte)'R' && bytes[1] == (byte)'I' && bytes[2] == (byte)'F' && bytes[3] == (byte)'F' &&
-            bytes[8] == (byte)'W' && bytes[9] == (byte)'E' && bytes[10] == (byte)'B' && bytes[11] == (byte)'P')
-        {
-            return true;
-        }
-
-        // BMP: BM + cabecera DIB válida
-        if (bytes.Length >= 18 && bytes[0] == (byte)'B' && bytes[1] == (byte)'M')
-        {
-            int dibSize = BitConverter.ToInt32(bytes, 14);
-            if (dibSize is 12 or 40 or 52 or 56 or 108 or 124)
-                return true;
-        }
-
-        return false;
-    }
-
-    private static async Task<bool> EsImagenDecodificableAsync(byte[] bytes)
-    {
-        if (!TieneFirmaImagenValida(bytes))
-            return false;
-
-#if ANDROID
-        return await Task.Run(() =>
-        {
-            try
-            {
-                using var boundsOptions = new Android.Graphics.BitmapFactory.Options
-                {
-                    InJustDecodeBounds = true
-                };
-                Android.Graphics.BitmapFactory.DecodeByteArray(bytes, 0, bytes.Length, boundsOptions);
-                if (boundsOptions.OutWidth <= 0 || boundsOptions.OutHeight <= 0)
-                    return false;
-
-                int maxDim = Math.Max(boundsOptions.OutWidth, boundsOptions.OutHeight);
-                int sampleSize = 1;
-                while (maxDim / sampleSize > 256)
-                {
-                    sampleSize *= 2;
-                }
-
-                using var decodeOptions = new Android.Graphics.BitmapFactory.Options
-                {
-                    InSampleSize = sampleSize,
-                    InPreferredConfig = Android.Graphics.Bitmap.Config.Rgb565
-                };
-                using var bitmap = Android.Graphics.BitmapFactory.DecodeByteArray(bytes, 0, bytes.Length, decodeOptions);
-                return bitmap is not null && bitmap.Width > 0 && bitmap.Height > 0;
-            }
-            catch
-            {
-                return false;
-            }
-        }).ConfigureAwait(false);
-#elif WINDOWS
-        try
-        {
-            using var inMemoryStream = new InMemoryRandomAccessStream();
-            await inMemoryStream.WriteAsync(bytes.AsBuffer()).AsTask().ConfigureAwait(false);
-            inMemoryStream.Seek(0);
-
-            var decoder = await BitmapDecoder.CreateAsync(inMemoryStream).AsTask().ConfigureAwait(false);
-            if (decoder.PixelWidth == 0 || decoder.PixelHeight == 0)
-                return false;
-
-            uint maxDim = Math.Max(decoder.PixelWidth, decoder.PixelHeight);
-            double escala = maxDim > 256u ? 256.0 / maxDim : 1.0;
-            var transform = new BitmapTransform
-            {
-                ScaledWidth = Math.Max(1u, (uint)Math.Round(decoder.PixelWidth * escala)),
-                ScaledHeight = Math.Max(1u, (uint)Math.Round(decoder.PixelHeight * escala)),
-                InterpolationMode = BitmapInterpolationMode.NearestNeighbor
-            };
-
-            var pixelProvider = await decoder.GetPixelDataAsync(
-                BitmapPixelFormat.Bgra8,
-                BitmapAlphaMode.Premultiplied,
-                transform,
-                ExifOrientationMode.IgnoreExifOrientation,
-                ColorManagementMode.DoNotColorManage).AsTask().ConfigureAwait(false);
-
-            var pixels = pixelProvider.DetachPixelData();
-            return pixels is { Length: > 0 };
-        }
-        catch
-        {
-            return false;
-        }
-#else
-        await Task.CompletedTask;
-        return true;
-#endif
-    }
-
-    private static async Task<byte[]?> CargarYValidarImagenComprobanteAsync(string? rutaCruda)
-    {
-        try
-        {
-            if (!TryResolverRutaComprobantePermitida(rutaCruda, out var rutaCanonizada))
-                return null;
-
-            byte[] bytes;
-            await using (var fs = new FileStream(
-                rutaCanonizada,
-                FileMode.Open,
-                FileAccess.Read,
-                FileShare.Read,
-                bufferSize: 81920,
-                options: FileOptions.Asynchronous | FileOptions.SequentialScan))
-            {
-                if (fs.Length < TamanoMinimoComprobanteBytes || fs.Length > TamanoMaximoComprobanteBytes)
-                    return null;
-
-                using var ms = new MemoryStream((int)fs.Length);
-                var buffer = new byte[81920];
-                long totalLeido = 0;
-                int leidos;
-                while ((leidos = await fs.ReadAsync(buffer.AsMemory(0, buffer.Length)).ConfigureAwait(false)) > 0)
-                {
-                    totalLeido += leidos;
-                    if (totalLeido > TamanoMaximoComprobanteBytes)
-                        return null;
-
-                    ms.Write(buffer, 0, leidos);
-                }
-
-                if (totalLeido < TamanoMinimoComprobanteBytes)
-                    return null;
-
-                bytes = ms.ToArray();
-            }
-
-            if (!await EsImagenDecodificableAsync(bytes).ConfigureAwait(false))
-                return null;
-
-            return bytes;
-        }
-        catch
-        {
-            return null;
-        }
-    }
-
-    private async Task MostrarImagenComprobanteAsync(string gastoId, string? comprobanteId)
-    {
-        if (_cargandoComprobante || _ocupado || _navegando || string.IsNullOrWhiteSpace(gastoId))
+        if (_ocupado || _navegando || string.IsNullOrWhiteSpace(gastoId) || Shell.Current is null)
             return;
 
-        // 1-2. Instantánea vigente de sesión (UID + generación)
+        // 1. Instantánea vigente de sesión (UID + generación)
         var (generacion, uid) = ObtenerInstantaneaSesion();
         if (!EsSesionVigente(generacion, uid) ||
             generacion != _detalleGeneracion ||
@@ -1011,7 +591,7 @@ public partial class DetalleRendicion : ContentPage
             return;
         }
 
-        // 3. Verificar que _detalleActual pertenezca al usuario activo
+        // 2. Verificar que _detalleActual pertenezca al usuario activo
         var detalle = _detalleActual;
         if (detalle is null ||
             !string.Equals(detalle.Rendicion.UsuarioId, uid, StringComparison.Ordinal))
@@ -1019,7 +599,7 @@ public partial class DetalleRendicion : ContentPage
             return;
         }
 
-        // 4. Localizar el gasto dentro de la rendición actual y validar pertenencia
+        // 3. Localizar el gasto dentro de la rendición actual y validar pertenencia
         var gasto = detalle.Gastos.FirstOrDefault(g =>
             string.Equals(g.Id, gastoId, StringComparison.Ordinal) &&
             string.Equals(g.UsuarioId, uid, StringComparison.Ordinal) &&
@@ -1031,7 +611,7 @@ public partial class DetalleRendicion : ContentPage
             return;
         }
 
-        // 5-6. Verificar relación concreta gasto -> comprobante y obtener ruta desde _detalleActual
+        // 4. Verificar relación concreta gasto -> comprobante (sin pasar nunca rutas físicas en la navegación)
         var comprobante = gasto.Comprobante;
         bool comprobanteValido = comprobante is not null &&
             (string.IsNullOrWhiteSpace(gasto.ComprobanteId) ||
@@ -1041,63 +621,35 @@ public partial class DetalleRendicion : ContentPage
 
         if (!comprobanteValido || string.IsNullOrWhiteSpace(comprobante!.ImagenRuta))
         {
-            await DisplayAlertAsync("Comprobante", MensajeErrorComprobante, "Aceptar");
+            await DisplayAlertAsync("Comprobante", "Este gasto no tiene una imagen de comprobante asociada.", "Aceptar");
             return;
         }
 
-        var rutaAutorizada = comprobante.ImagenRuta;
-        var tituloComprobante = string.IsNullOrWhiteSpace(gasto.Descripcion) ? "Comprobante" : gasto.Descripcion;
-        var solicitudComprobanteId = Interlocked.Increment(ref _solicitudComprobanteId);
+        string compIdEfectivo = !string.IsNullOrWhiteSpace(comprobante.Id)
+            ? comprobante.Id
+            : (gasto.ComprobanteId ?? string.Empty);
 
-        _cargandoComprobante = true;
+        _navegando = true;
         try
         {
-            // 7. Resolver, validar seguridad de ruta/enlaces/extensión/contenido y leer bytes de forma acotada
-            var imagenBytes = await Task.Run(() => CargarYValidarImagenComprobanteAsync(rutaAutorizada));
+            string destino = string.IsNullOrWhiteSpace(compIdEfectivo)
+                ? $"{VisorComprobante.RutaNavegacion}?gastoId={Uri.EscapeDataString(gasto.Id)}"
+                : $"{VisorComprobante.RutaNavegacion}?gastoId={Uri.EscapeDataString(gasto.Id)}&comprobanteId={Uri.EscapeDataString(compIdEfectivo)}";
 
-            // 8. Revalidar sesión, generación, detalle activo y vigencia de la solicitud antes de tocar la UI
-            if (solicitudComprobanteId != Volatile.Read(ref _solicitudComprobanteId) ||
-                !EsSesionVigente(generacion, uid) ||
-                !ReferenceEquals(_detalleActual, detalle) ||
-                generacion != _detalleGeneracion ||
-                !string.Equals(uid, _detalleUid, StringComparison.Ordinal))
-            {
-                return;
-            }
-
-            if (imagenBytes is null)
-            {
-                await DisplayAlertAsync("Comprobante", MensajeErrorComprobante, "Aceptar");
-                return;
-            }
-
-            LblTituloComprobanteOverlay.Text = tituloComprobante;
-            ImgComprobanteOverlay.Source = ImageSource.FromStream(() => new MemoryStream(imagenBytes, writable: false));
-            OverlayComprobante.IsVisible = true;
+            await Shell.Current.GoToAsync(destino, animate: false);
         }
-        catch
+        catch (Exception ex)
         {
-            if (solicitudComprobanteId == Volatile.Read(ref _solicitudComprobanteId) &&
-                EsSesionVigente(generacion, uid))
+            System.Diagnostics.Debug.WriteLine($"[DETALLERENDICION] Error abriendo visor ({ex.GetType().Name}).");
+            if (EsSesionVigente(generacion, uid))
             {
                 await DisplayAlertAsync("Comprobante", MensajeErrorComprobante, "Aceptar");
             }
         }
         finally
         {
-            if (solicitudComprobanteId == Volatile.Read(ref _solicitudComprobanteId))
-            {
-                _cargandoComprobante = false;
-            }
+            _navegando = false;
         }
-    }
-
-    private void OnCerrarComprobanteOverlayClicked(object? sender, EventArgs e)
-    {
-        Interlocked.Increment(ref _solicitudComprobanteId);
-        OverlayComprobante.IsVisible = false;
-        ImgComprobanteOverlay.Source = null;
-        LblTituloComprobanteOverlay.Text = "Comprobante";
     }
 
     private async Task AbrirDetalleGastoAsync(string gastoId)
@@ -1304,15 +856,6 @@ public partial class DetalleRendicion : ContentPage
     {
         if (_navegando)
             return;
-
-        if (OverlayComprobante.IsVisible)
-        {
-            Interlocked.Increment(ref _solicitudComprobanteId);
-            OverlayComprobante.IsVisible = false;
-            ImgComprobanteOverlay.Source = null;
-            LblTituloComprobanteOverlay.Text = "Comprobante";
-            return;
-        }
 
         _navegando = true;
         try

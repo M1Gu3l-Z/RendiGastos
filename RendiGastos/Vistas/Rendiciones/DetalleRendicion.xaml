@@ -330,52 +330,5 @@
                 </VerticalStackLayout>
             </ScrollView>
         </Grid>
-
-        <!-- Visor seguro de imagen de comprobante (solo lectura, cuando existe archivo local) -->
-        <Grid x:Name="OverlayComprobante"
-              IsVisible="False"
-              BackgroundColor="#CC0D2B38"
-              Padding="20">
-            <Border BackgroundColor="#FFFFFF"
-                    Stroke="#D7E7EE"
-                    StrokeThickness="1"
-                    StrokeShape="RoundRectangle 18"
-                    MaximumWidthRequest="640"
-                    MaximumHeightRequest="640"
-                    HorizontalOptions="Center"
-                    VerticalOptions="Center"
-                    Padding="16">
-                <Grid RowDefinitions="Auto, *, Auto" RowSpacing="12">
-                    <Label x:Name="LblTituloComprobanteOverlay"
-                           Grid.Row="0"
-                           Text="Comprobante adjunto"
-                           FontSize="15"
-                           FontAttributes="Bold"
-                           TextColor="#124B63" />
-
-                    <Border Grid.Row="1"
-                            BackgroundColor="#F4F7FB"
-                            Stroke="#D7E7EE"
-                            StrokeThickness="1"
-                            StrokeShape="RoundRectangle 12"
-                            Padding="6">
-                        <Image x:Name="ImgComprobanteOverlay"
-                               Aspect="AspectFit"
-                               MinimumHeightRequest="220"
-                               MaximumHeightRequest="440" />
-                    </Border>
-
-                    <Button Grid.Row="2"
-                            Text="Cerrar"
-                            Clicked="OnCerrarComprobanteOverlayClicked"
-                            BackgroundColor="#124B63"
-                            TextColor="#FFFFFF"
-                            FontAttributes="Bold"
-                            FontSize="13"
-                            HeightRequest="42"
-                            CornerRadius="12" />
-                </Grid>
-            </Border>
-        </Grid>
     </Grid>
 </ContentPage>

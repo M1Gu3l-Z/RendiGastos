@@ -14,12 +14,14 @@ public partial class DetalleGasto : ContentPage
 {
     private readonly IGastoServicio _gastoServicio;
     private AutenticacionServicio? _authSuscrito;
+    private CancellationTokenSource? _ctsMiniatura;
     private Gasto? _gastoActual;
     private long _generacionSesionActual;
     private string? _uidSesionActual;
     private long _gastoActualGeneracion;
     private string? _gastoActualUid;
     private bool _gastoActualEditable;
+    private bool _gastoTieneImagenRegistrada;
     private long _solicitudCargaId;
     private long _operacionAccionId;
     private bool _ocupado;
@@ -44,6 +46,32 @@ public partial class DetalleGasto : ContentPage
     private void OnDetalleGastoUnloaded(object? sender, EventArgs e)
     {
         DesuscribirCambiosSesion();
+        CancelarCargaMiniatura();
+        ImgMiniaturaComprobante.Source = null;
+    }
+
+    protected override void OnDisappearing()
+    {
+        base.OnDisappearing();
+        CancelarCargaMiniatura();
+        ImgMiniaturaComprobante.Source = null;
+    }
+
+    private void CancelarCargaMiniatura()
+    {
+        var anterior = Interlocked.Exchange(ref _ctsMiniatura, null);
+        if (anterior is not null)
+        {
+            try { anterior.Cancel(); } catch { }
+            try { anterior.Dispose(); } catch { }
+        }
+    }
+
+    private AlmacenamientoComprobantesServicio ObtenerAlmacenamientoComprobantes()
+    {
+        return Handler?.MauiContext?.Services.GetService<AlmacenamientoComprobantesServicio>()
+               ?? IPlatformApplication.Current?.Services?.GetService<AlmacenamientoComprobantesServicio>()
+               ?? new AlmacenamientoComprobantesServicio();
     }
 
     private IAutenticacionServicio? ObtenerServicioAutenticacion()
@@ -131,15 +159,22 @@ public partial class DetalleGasto : ContentPage
 
     private void LimpiarDetalleActual(bool mostrarNoEncontrado, string? titulo = null, string? subtitulo = null)
     {
+        CancelarCargaMiniatura();
         _gastoActual = null;
         _gastoActualGeneracion = 0;
         _gastoActualUid = null;
         _gastoActualEditable = false;
+        _gastoTieneImagenRegistrada = false;
         _ocupado = false;
         _navegando = false;
         BtnEditar.IsVisible = false;
         BtnEliminar.IsVisible = false;
         CardPrincipal.IsVisible = false;
+        CardComprobante.IsVisible = false;
+        ImgMiniaturaComprobante.Source = null;
+        ImgMiniaturaComprobante.IsVisible = false;
+        LblAvisoMiniaturaComprobante.IsVisible = false;
+        LblAvisoMiniaturaComprobante.Text = string.Empty;
         CardDetalles.IsVisible = false;
         SeccionProveedor.IsVisible = false;
         SeccionItemsResumen.IsVisible = false;
@@ -390,6 +425,8 @@ public partial class DetalleGasto : ContentPage
             CardPrincipal.IsVisible = true;
             CardDetalles.IsVisible = true;
             BorderNoEncontrado.IsVisible = false;
+
+            await CargarVistaPreviaComprobanteAsync(gasto, generacion, uid, solicitudId);
         }
         catch (Exception ex)
         {
@@ -429,6 +466,163 @@ public partial class DetalleGasto : ContentPage
             BorderEstado.BackgroundColor = Color.FromArgb("#FEF3C7");
             BorderEstado.Stroke = Color.FromArgb("#F59E0B");
             LblEstado.TextColor = Color.FromArgb("#B45309");
+        }
+    }
+
+    private async Task CargarVistaPreviaComprobanteAsync(Gasto gasto, long generacion, string uid, long solicitudId)
+    {
+        CancelarCargaMiniatura();
+        ImgMiniaturaComprobante.Source = null;
+        ImgMiniaturaComprobante.IsVisible = false;
+        LblAvisoMiniaturaComprobante.IsVisible = false;
+        LblAvisoMiniaturaComprobante.Text = string.Empty;
+        _gastoTieneImagenRegistrada = false;
+
+        if (gasto.Comprobante is null || string.IsNullOrWhiteSpace(gasto.Comprobante.ImagenRuta))
+        {
+            CardComprobante.IsVisible = false;
+            return;
+        }
+
+        var almacenamiento = ObtenerAlmacenamientoComprobantes();
+        var acceso = VisorComprobanteSeguridad.EvaluarAccesoComprobante(
+            gasto,
+            uid,
+            gasto.Comprobante.Id,
+            almacenamiento);
+
+        if (!EsCargaVigente(generacion, uid, solicitudId))
+            return;
+
+        if (acceso.Estado == EstadoAccesoComprobante.SinImagen ||
+            acceso.Estado == EstadoAccesoComprobante.AccesoRechazado ||
+            acceso.Estado == EstadoAccesoComprobante.SesionInvalida ||
+            acceso.Estado == EstadoAccesoComprobante.GastoNoDisponible)
+        {
+            CardComprobante.IsVisible = false;
+            return;
+        }
+
+        _gastoTieneImagenRegistrada = true;
+        CardComprobante.IsVisible = true;
+
+        if (acceso.Estado == EstadoAccesoComprobante.ArchivoInexistente ||
+            acceso.Estado == EstadoAccesoComprobante.ArchivoDanado ||
+            string.IsNullOrWhiteSpace(acceso.RutaCanonizada))
+        {
+            BorderEstadoImagenComprobante.BackgroundColor = Color.FromArgb("#FEF3C7");
+            BorderEstadoImagenComprobante.Stroke = Color.FromArgb("#F59E0B");
+            LblEstadoImagenComprobante.TextColor = Color.FromArgb("#B45309");
+            LblEstadoImagenComprobante.Text = acceso.Estado == EstadoAccesoComprobante.ArchivoDanado
+                ? "Archivo dañado"
+                : "No disponible";
+
+            LblAvisoMiniaturaComprobante.Text = acceso.Estado == EstadoAccesoComprobante.ArchivoDanado
+                ? "No se pudo previsualizar el comprobante."
+                : "La imagen histórica no está disponible en el dispositivo.";
+            LblAvisoMiniaturaComprobante.IsVisible = true;
+            return;
+        }
+
+        BorderEstadoImagenComprobante.BackgroundColor = Color.FromArgb("#EAF5FB");
+        BorderEstadoImagenComprobante.Stroke = Color.FromArgb("#1686A3");
+        LblEstadoImagenComprobante.TextColor = Color.FromArgb("#124B63");
+        LblEstadoImagenComprobante.Text = "Disponible";
+
+        var cts = new CancellationTokenSource();
+        var anterior = Interlocked.Exchange(ref _ctsMiniatura, cts);
+        if (anterior is not null)
+        {
+            try { anterior.Cancel(); } catch { }
+            try { anterior.Dispose(); } catch { }
+        }
+
+        try
+        {
+            var miniatura = await VisorComprobanteSeguridad.CargarYDecodificarImagenSeguraAsync(
+                acceso.RutaCanonizada,
+                VisorComprobanteSeguridad.BordeMaximoMiniaturaPx,
+                cts.Token);
+
+            if (!EsCargaVigente(generacion, uid, solicitudId) || cts.IsCancellationRequested)
+                return;
+
+            if (miniatura is null || miniatura.Bytes.Length == 0)
+            {
+                BorderEstadoImagenComprobante.BackgroundColor = Color.FromArgb("#FEF3C7");
+                BorderEstadoImagenComprobante.Stroke = Color.FromArgb("#F59E0B");
+                LblEstadoImagenComprobante.TextColor = Color.FromArgb("#B45309");
+                LblEstadoImagenComprobante.Text = "Archivo dañado";
+                LblAvisoMiniaturaComprobante.Text = "No se pudo previsualizar el comprobante.";
+                LblAvisoMiniaturaComprobante.IsVisible = true;
+                return;
+            }
+
+            var bytes = miniatura.Bytes;
+            ImgMiniaturaComprobante.Source = ImageSource.FromStream(() => new MemoryStream(bytes, writable: false));
+            ImgMiniaturaComprobante.IsVisible = true;
+        }
+        catch (OperationCanceledException)
+        {
+            // Cancelación controlada al cambiar de pantalla o sesión.
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[DETALLEGASTO] Error controlado cargando miniatura ({ex.GetType().Name}).");
+            if (EsCargaVigente(generacion, uid, solicitudId))
+            {
+                LblAvisoMiniaturaComprobante.Text = "No se pudo previsualizar el comprobante.";
+                LblAvisoMiniaturaComprobante.IsVisible = true;
+            }
+        }
+    }
+
+    private async void OnVerComprobanteClicked(object? sender, EventArgs e)
+    {
+        if (_ocupado || _navegando || !_gastoTieneImagenRegistrada || Shell.Current is null)
+            return;
+
+        var gasto = _gastoActual;
+        var generacion = _gastoActualGeneracion;
+        var uid = _gastoActualUid;
+        if (gasto is null ||
+            string.IsNullOrWhiteSpace(gasto.Id) ||
+            gasto.Comprobante is null ||
+            string.IsNullOrWhiteSpace(gasto.Comprobante.ImagenRuta) ||
+            !EsSesionVigente(generacion, uid) ||
+            !string.Equals(gasto.UsuarioId, uid, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        string compId = !string.IsNullOrWhiteSpace(gasto.Comprobante.Id)
+            ? gasto.Comprobante.Id
+            : (gasto.ComprobanteId ?? string.Empty);
+
+        long accionId = Interlocked.Increment(ref _operacionAccionId);
+        _navegando = true;
+        try
+        {
+            string destino = string.IsNullOrWhiteSpace(compId)
+                ? $"{VisorComprobante.RutaNavegacion}?gastoId={Uri.EscapeDataString(gasto.Id)}"
+                : $"{VisorComprobante.RutaNavegacion}?gastoId={Uri.EscapeDataString(gasto.Id)}&comprobanteId={Uri.EscapeDataString(compId)}";
+
+            await Shell.Current.GoToAsync(destino, animate: false);
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[DETALLEGASTO] Error al abrir visor ({ex.GetType().Name}).");
+            if (accionId == Volatile.Read(ref _operacionAccionId) && EsSesionVigente(generacion, uid))
+            {
+                await DisplayAlertAsync("Comprobante", "No se pudo abrir el visor de comprobantes. Intenta nuevamente.", "Aceptar");
+            }
+        }
+        finally
+        {
+            if (accionId == Volatile.Read(ref _operacionAccionId))
+            {
+                _navegando = false;
+            }
         }
     }
 

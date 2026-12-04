@@ -1,0 +1,239 @@
+<?xml version="1.0" encoding="utf-8" ?>
+<ContentPage xmlns="http://schemas.microsoft.com/dotnet/2021/maui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2009/xaml"
+             x:Class="RendiGastos.Vistas.Gastos.VisorComprobante"
+             Title="Comprobante"
+             Shell.NavBarIsVisible="False"
+             SafeAreaEdges="All"
+             BackgroundColor="#F4F7FB">
+
+    <Grid RowDefinitions="Auto, *, Auto">
+
+        <!-- BARRA SUPERIOR CORPORATIVA -->
+        <Border Grid.Row="0"
+                BackgroundColor="#FFFFFF"
+                Stroke="Transparent"
+                StrokeThickness="0"
+                Padding="20,14,20,12">
+            <Grid ColumnDefinitions="Auto, *, Auto" ColumnSpacing="12">
+                <Button x:Name="BtnVolver"
+                        Grid.Column="0"
+                        Text="←"
+                        SemanticProperties.Description="Volver"
+                        Clicked="OnVolverClicked"
+                        BackgroundColor="#EAF5FB"
+                        TextColor="#124B63"
+                        BorderColor="Transparent"
+                        BorderWidth="0"
+                        FontSize="18"
+                        FontAttributes="Bold"
+                        WidthRequest="42"
+                        HeightRequest="42"
+                        CornerRadius="12"
+                        Padding="0" />
+
+                <VerticalStackLayout Grid.Column="1" VerticalOptions="Center" Spacing="1">
+                    <Label Text="Comprobante"
+                           FontSize="18"
+                           FontAttributes="Bold"
+                           TextColor="#124B63" />
+                    <Label x:Name="LblSubtituloComprobante"
+                           Text="INTAI S.A.C. · Visor de comprobante"
+                           FontSize="11.5"
+                           TextColor="#5C768D"
+                           LineBreakMode="TailTruncation" />
+                </VerticalStackLayout>
+
+                <Border x:Name="BadgePorcentajeZoom"
+                        Grid.Column="2"
+                        IsVisible="False"
+                        BackgroundColor="#EAF5FB"
+                        Stroke="#1686A3"
+                        StrokeThickness="1"
+                        StrokeShape="RoundRectangle 10"
+                        Padding="10,6"
+                        VerticalOptions="Center">
+                    <Label x:Name="LblPorcentajeZoom"
+                           Text="100%"
+                           FontSize="12"
+                           FontAttributes="Bold"
+                           TextColor="#124B63"
+                           HorizontalTextAlignment="Center" />
+                </Border>
+            </Grid>
+        </Border>
+
+        <!-- ÁREA CENTRAL DEL VISOR -->
+        <Grid Grid.Row="1" BackgroundColor="#0E2533">
+
+            <!-- LIENZO INTERACTIVO CON RECORTE SEGURO -->
+            <Grid x:Name="ViewportComprobante"
+                  IsClippedToBounds="True"
+                  BackgroundColor="#0E2533"
+                  HorizontalOptions="Fill"
+                  VerticalOptions="Fill"
+                  SizeChanged="OnViewportSizeChanged">
+
+                <Image x:Name="ImgComprobante"
+                       IsVisible="False"
+                       Aspect="AspectFit"
+                       AnchorX="0.5"
+                       AnchorY="0.5"
+                       HorizontalOptions="Fill"
+                       VerticalOptions="Fill"
+                       InputTransparent="True" />
+            </Grid>
+
+            <!-- ESTADO CARGANDO -->
+            <Border x:Name="PanelCargando"
+                    IsVisible="False"
+                    BackgroundColor="#FFFFFF"
+                    Stroke="#D7E7EE"
+                    StrokeThickness="1"
+                    StrokeShape="RoundRectangle 16"
+                    Padding="24,22"
+                    HorizontalOptions="Center"
+                    VerticalOptions="Center"
+                    MaximumWidthRequest="340">
+                <VerticalStackLayout Spacing="10" HorizontalOptions="Center">
+                    <ActivityIndicator IsRunning="True" Color="#1686A3" />
+                    <Label Text="Cargando comprobante..."
+                           FontSize="13.5"
+                           FontAttributes="Bold"
+                           TextColor="#124B63"
+                           HorizontalTextAlignment="Center" />
+                </VerticalStackLayout>
+            </Border>
+
+            <!-- ESTADO INFORMATIVO / ERROR CONTROLADO -->
+            <Border x:Name="PanelEstado"
+                    IsVisible="False"
+                    BackgroundColor="#FFFFFF"
+                    Stroke="#D7E7EE"
+                    StrokeThickness="1"
+                    StrokeShape="RoundRectangle 18"
+                    Padding="24,26"
+                    Margin="20"
+                    HorizontalOptions="Center"
+                    VerticalOptions="Center"
+                    MaximumWidthRequest="420">
+                <VerticalStackLayout Spacing="12" HorizontalOptions="Center">
+                    <Border BackgroundColor="#EAF5FB"
+                            Stroke="#D7E7EE"
+                            StrokeThickness="1"
+                            StrokeShape="RoundRectangle 28"
+                            WidthRequest="56"
+                            HeightRequest="56"
+                            HorizontalOptions="Center">
+                        <Label x:Name="LblIconoEstado"
+                               Text="📄"
+                               FontSize="24"
+                               HorizontalOptions="Center"
+                               VerticalOptions="Center" />
+                    </Border>
+                    <Label x:Name="LblEstadoTitulo"
+                           Text="Comprobante no disponible"
+                           FontSize="15.5"
+                           FontAttributes="Bold"
+                           TextColor="#124B63"
+                           HorizontalTextAlignment="Center" />
+                    <Label x:Name="LblEstadoMensaje"
+                           Text="No se pudo visualizar el comprobante solicitado."
+                           FontSize="13"
+                           TextColor="#5C768D"
+                           HorizontalTextAlignment="Center" />
+                    <Button Text="Volver"
+                            Clicked="OnVolverClicked"
+                            BackgroundColor="#124B63"
+                            TextColor="#FFFFFF"
+                            BorderColor="Transparent"
+                            BorderWidth="0"
+                            FontAttributes="Bold"
+                            FontSize="13"
+                            HeightRequest="42"
+                            WidthRequest="140"
+                            CornerRadius="12"
+                            HorizontalOptions="Center" />
+                </VerticalStackLayout>
+            </Border>
+        </Grid>
+
+        <!-- BARRA INFERIOR DE CONTROLES DE ZOOM -->
+        <Border x:Name="BarraControlesZoom"
+                Grid.Row="2"
+                IsVisible="False"
+                BackgroundColor="#FFFFFF"
+                Stroke="#D7E7EE"
+                StrokeThickness="1"
+                Padding="16,12,16,14">
+            <VerticalStackLayout HorizontalOptions="Fill"
+                                 MaximumWidthRequest="520"
+                                 Spacing="6">
+                <Grid ColumnDefinitions="Auto, Auto, Auto, *, Auto" ColumnSpacing="10">
+                    <Button x:Name="BtnZoomOut"
+                            Grid.Column="0"
+                            Text="−"
+                            SemanticProperties.Description="Reducir zoom"
+                            Clicked="OnReducirZoomClicked"
+                            BackgroundColor="#EAF5FB"
+                            TextColor="#124B63"
+                            BorderColor="#1686A3"
+                            BorderWidth="1"
+                            FontSize="20"
+                            FontAttributes="Bold"
+                            WidthRequest="46"
+                            HeightRequest="42"
+                            CornerRadius="12"
+                            Padding="0" />
+
+                    <Label x:Name="LblZoomBarra"
+                           Grid.Column="1"
+                           Text="100%"
+                           FontSize="13.5"
+                           FontAttributes="Bold"
+                           TextColor="#124B63"
+                           WidthRequest="56"
+                           HorizontalTextAlignment="Center"
+                           VerticalOptions="Center" />
+
+                    <Button x:Name="BtnZoomIn"
+                            Grid.Column="2"
+                            Text="+"
+                            SemanticProperties.Description="Aumentar zoom"
+                            Clicked="OnAumentarZoomClicked"
+                            BackgroundColor="#1686A3"
+                            TextColor="#FFFFFF"
+                            BorderColor="Transparent"
+                            BorderWidth="0"
+                            FontSize="20"
+                            FontAttributes="Bold"
+                            WidthRequest="46"
+                            HeightRequest="42"
+                            CornerRadius="12"
+                            Padding="0" />
+
+                    <Button x:Name="BtnRestablecer"
+                            Grid.Column="4"
+                            Text="Restablecer"
+                            Clicked="OnRestablecerVistaClicked"
+                            BackgroundColor="#124B63"
+                            TextColor="#FFFFFF"
+                            BorderColor="Transparent"
+                            BorderWidth="0"
+                            FontSize="12.5"
+                            FontAttributes="Bold"
+                            HeightRequest="42"
+                            CornerRadius="12"
+                            Padding="14,0" />
+                </Grid>
+
+                <Label x:Name="LblAyudaGestos"
+                       Text="Usa los controles para ampliar y arrastra para desplazarte."
+                       FontSize="11"
+                       TextColor="#5C768D"
+                       HorizontalTextAlignment="Center" />
+            </VerticalStackLayout>
+        </Border>
+
+    </Grid>
+</ContentPage>

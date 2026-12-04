@@ -169,6 +169,80 @@
                     </VerticalStackLayout>
                 </Border>
 
+                <!-- COMPROBANTE ADJUNTO (visible únicamente cuando el gasto tiene imagen registrada) -->
+                <Border x:Name="CardComprobante"
+                        BackgroundColor="#FFFFFF"
+                        Stroke="#D7E7EE"
+                        StrokeThickness="1"
+                        StrokeShape="RoundRectangle 18"
+                        Padding="16"
+                        IsVisible="False">
+                    <VerticalStackLayout Spacing="12">
+                        <Grid ColumnDefinitions="*, Auto" ColumnSpacing="8">
+                            <Label Grid.Column="0"
+                                   Text="Comprobante adjunto"
+                                   FontSize="15"
+                                   FontAttributes="Bold"
+                                   TextColor="#124B63"
+                                   VerticalOptions="Center" />
+
+                            <Border x:Name="BorderEstadoImagenComprobante"
+                                    Grid.Column="1"
+                                    BackgroundColor="#EAF5FB"
+                                    Stroke="#1686A3"
+                                    StrokeThickness="1"
+                                    StrokeShape="RoundRectangle 8"
+                                    Padding="10,4"
+                                    VerticalOptions="Center">
+                                <Label x:Name="LblEstadoImagenComprobante"
+                                       Text="Disponible"
+                                       FontSize="11"
+                                       FontAttributes="Bold"
+                                       TextColor="#124B63" />
+                            </Border>
+                        </Grid>
+
+                        <Border x:Name="ContenedorMiniaturaComprobante"
+                                BackgroundColor="#F3F8FC"
+                                Stroke="#D7E7EE"
+                                StrokeThickness="1"
+                                StrokeShape="RoundRectangle 14"
+                                HeightRequest="180"
+                                Padding="8">
+                            <Border.GestureRecognizers>
+                                <TapGestureRecognizer Tapped="OnVerComprobanteClicked" />
+                            </Border.GestureRecognizers>
+                            <Grid>
+                                <Image x:Name="ImgMiniaturaComprobante"
+                                       IsVisible="False"
+                                       Aspect="AspectFit"
+                                       HorizontalOptions="Fill"
+                                       VerticalOptions="Fill" />
+                                <Label x:Name="LblAvisoMiniaturaComprobante"
+                                       IsVisible="False"
+                                       Text="Imagen no disponible"
+                                       FontSize="12.5"
+                                       TextColor="#5C768D"
+                                       HorizontalOptions="Center"
+                                       VerticalOptions="Center"
+                                       HorizontalTextAlignment="Center" />
+                            </Grid>
+                        </Border>
+
+                        <Button x:Name="BtnVerComprobante"
+                                Text="Ver comprobante"
+                                Clicked="OnVerComprobanteClicked"
+                                BackgroundColor="#1686A3"
+                                TextColor="#FFFFFF"
+                                BorderColor="Transparent"
+                                BorderWidth="0"
+                                FontSize="13.5"
+                                FontAttributes="Bold"
+                                HeightRequest="42"
+                                CornerRadius="12" />
+                    </VerticalStackLayout>
+                </Border>
+
                 <!-- SECCIONES: DATOS GENERALES Y FISCALES (CardDetalles) -->
                 <Border x:Name="CardDetalles"
                         BackgroundColor="#FFFFFF"

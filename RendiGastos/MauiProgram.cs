@@ -125,6 +125,7 @@ namespace RendiGastos
             builder.Services.AddTransient<Gastos>();
             builder.Services.AddTransient<CrearGasto>();
             builder.Services.AddTransient<DetalleGasto>();
+            builder.Services.AddTransient<VisorComprobante>();
             builder.Services.AddTransient<Rendiciones>();
             builder.Services.AddTransient<CrearRendicion>();
             builder.Services.AddTransient<DetalleRendicion>();

@@ -26,6 +26,7 @@ public partial class AppShell : Shell
         Routing.RegisterRoute(Rutas.DetalleRendicion, typeof(Vistas.Rendiciones.DetalleRendicion));
         Routing.RegisterRoute(Rutas.CrearGasto, typeof(Vistas.Gastos.CrearGasto));
         Routing.RegisterRoute(Rutas.DetalleGasto, typeof(Vistas.Gastos.DetalleGasto));
+        Routing.RegisterRoute(Vistas.Gastos.VisorComprobante.RutaNavegacion, typeof(Vistas.Gastos.VisorComprobante));
 
         Loaded += OnShellLoaded;
         Unloaded += OnShellUnloaded;
