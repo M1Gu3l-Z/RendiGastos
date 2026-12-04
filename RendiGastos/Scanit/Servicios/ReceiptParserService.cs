@@ -46,7 +46,7 @@ public partial class ReceiptParserService : IReceiptParser
         "TOTAL NETO", "TOTAL HONORARIOS", "TOTAL POR HONORARIOS", "NETO RECIBIDO", "NETO A RECIBIR",
         "PRECIO VENTA", "VALOR VENTA", "MONTO NETO", "SON:", "EFECTIVO", "VUELTO", "CAMBIO",
         "TARJETA", "VISA", "MASTERCARD", "AMEX", "YAPE", "PLIN", "TRANSFERENCIA", "FORMA DE PAGO", "PAGOS REALIZADOS",
-        "CONDICION DE PAGO", "CONTADO", "CREDITO", "REPRESENTACION IMPRESA", "REPRESENTACIÓN IMPRESA",
+        "TIPO DE PAGO", "DEBITO", "DÉBITO", "DÉBI", "DEBIÍO", "CANCELADO", "CONDICION DE PAGO", "CONTADO", "CREDITO", "CRÉDITO", "REPRESENTACION IMPRESA", "REPRESENTACIÓN IMPRESA",
         "AUTORIZADO MEDIANTE", "RESOLUCION", "SUNAT", "GRACIAS POR SU COMPRA", "VUELVA PRONTO",
         "CONSULTE SU COMPROBANTE", "HASH:", "RESUMEN:", "CANT.", "CANTIDAD", "CANT PRECIO", "DESCRIPCION", "DESCRIPCIÓN",
         "P.UNIT", "P. UNIT", "PRECIO UNIT", "IMPORTE", "CLIENTE", "SEÑOR", "SENOR", "DIRECCION", "FECHA", "RUC", "R.U.C",
@@ -120,8 +120,41 @@ public partial class ReceiptParserService : IReceiptParser
     {
         ArgumentNullException.ThrowIfNull(ocrResult);
 
+        var profile = ResolveProfile(countryCode);
         var receipt = await ParseTextAsync(ocrResult.Text, countryCode, cancellationToken).ConfigureAwait(false);
         receipt.SpatialOcrText = BuildSpatialTextFromOcrResult(ocrResult, receipt.RawOcrText);
+
+        // Recuperación geométrica 2D controlada por BoundingBox cuando columnas separadas quedaron en líneas distintas
+        // (sin inventar importes ni sobrescribir valores ya reconocidos).
+        if (ocrResult.Lines.Count > 0 &&
+            (!receipt.Subtotal.HasValue ||
+             (!receipt.TaxAmount.HasValue && receipt.DocumentType != ReceiptDocumentType.ReciboPorHonorarios) ||
+             !receipt.Total.HasValue))
+        {
+            if (TryRecoverMissingAmountsFromSpatialLines(ocrResult.Lines, profile, receipt))
+            {
+                ValidateFinancialCoherenceWithoutMutation(ocrResult.Text, profile, receipt, hasCandidateConflict: false);
+                EvaluateDoubtfulFields(receipt, profile);
+            }
+        }
+
+        // Refinamiento espacial 2D de la tabla de productos usando BoundingBox para separar ítems multilínea
+        // sin colapsar toda la tabla en un único ítem ni inventar precios.
+        if (ocrResult.Lines.Count > 0)
+        {
+            var spatialItems = TryExtractTableZoneItemsWithBounds(ocrResult.Lines, receipt.Total);
+            if (spatialItems.Count > 0 && ShouldAdoptSpatialItems(spatialItems, receipt.Items))
+            {
+                receipt.Items = spatialItems;
+                var avgItemConf = receipt.Items.Average(it => it.Confidence);
+                if (receipt.Total is > 0 && Math.Abs(receipt.Items.Sum(it => it.TotalPrice) - receipt.Total.Value) <= 0.25m)
+                {
+                    avgItemConf = Math.Min(0.95, avgItemConf + 0.03);
+                }
+
+                receipt.FieldConfidences[ReceiptFieldNames.Items] = Math.Round(avgItemConf, 2);
+            }
+        }
 
         if (ocrResult.Confidence > 0 && ocrResult.Confidence < 0.75)
         {
@@ -131,7 +164,7 @@ public partial class ReceiptParserService : IReceiptParser
                 receipt.FieldConfidences[key] = Math.Round(receipt.FieldConfidences[key] * factor, 2);
             }
 
-            EvaluateDoubtfulFields(receipt, ResolveProfile(countryCode));
+            EvaluateDoubtfulFields(receipt, profile);
         }
 
         return receipt;
@@ -779,6 +812,9 @@ public partial class ReceiptParserService : IReceiptParser
             ref sawInvalidTax,
             ref sawInvalidTotal);
 
+        bool hasPositiveOtherTaxOps = HasPositiveNonSubtotalTaxOperations(lines);
+        bool hasExplicitSubtotalLabel = false;
+
         // Analizar línea por línea para extraer exclusivamente importes explícitamente etiquetados.
         // Política OCR-02 / REC-OCR-01: nunca fabricar subtotal, IGV ni total por división entre 1.18, tasa asumida o resta.
         for (var i = 0; i < lines.Count; i++)
@@ -811,9 +847,17 @@ public partial class ReceiptParserService : IReceiptParser
 
                 if (subExtracted && subValue is >= 0m)
                 {
-                    int priority = HighPrioritySubtotalRegex().IsMatch(subMatch.Value) ? 2 : 1;
+                    bool isExplicitSub = ExplicitSubtotalOnlyRegex().IsMatch(subMatch.Value);
+                    if (isExplicitSub)
+                    {
+                        hasExplicitSubtotalLabel = true;
+                    }
+
+                    int priority = isExplicitSub && hasPositiveOtherTaxOps
+                        ? 3
+                        : (HighPrioritySubtotalRegex().IsMatch(subMatch.Value) ? 2 : 1);
                     bool hasDec = subRawToken is not null && (subRawToken.Contains('.') || subRawToken.Contains(','));
-                    subtotalCandidates.Add(new AmountCandidate(subValue.Value, priority, priority == 2 ? 0.92 : 0.88, hasDec, false, subRawToken));
+                    subtotalCandidates.Add(new AmountCandidate(subValue.Value, priority, priority >= 2 ? 0.92 : 0.88, hasDec, false, subRawToken));
                 }
                 else if (subInvalidReason is not null)
                 {
@@ -899,6 +943,14 @@ public partial class ReceiptParserService : IReceiptParser
         }
 
         var (subtotal, subtotalConf, subtotalConflict) = ResolveAmountCandidates(subtotalCandidates, "Subtotal", receipt);
+        if (subtotal.HasValue && hasPositiveOtherTaxOps && !hasExplicitSubtotalLabel)
+        {
+            // Cuando existen operaciones exoneradas/inafectas/gratuitas positivas (> 0) y solo se reconoció Op. Gravadas,
+            // no asumir con alta confianza que Op. Gravadas equivale al subtotal completo del documento.
+            subtotalConf = Math.Min(subtotalConf, 0.65);
+            AddWarningOnce(receipt, "El comprobante incluye operaciones exoneradas, inafectas o gratuitas positivas; Op. Gravadas podría no equivaler al subtotal completo; requiere revisión.");
+        }
+
         var (total, totalConf, totalConflict) = ResolveAmountCandidates(totalCandidates, "Total", receipt);
 
         // Validar candidatos de IGV ambiguos sin separador decimal (ej. "IGV 137" en comprobante de Total 9.00)
@@ -1197,6 +1249,207 @@ public partial class ReceiptParserService : IReceiptParser
         return VerticalSummarySlotKind.None;
     }
 
+    private static bool TryRecoverMissingAmountsFromSpatialLines(
+        IReadOnlyList<OcrLine> ocrLines,
+        ICountryReceiptProfile profile,
+        ReceiptData receipt)
+    {
+        var labelEntries = new List<(int Index, VerticalSummarySlotKind Kind, string Line, OcrBoundingBox Box, float CenterY)>();
+        var amountEntries = new List<(int Index, decimal Value, string RawToken, OcrBoundingBox Box, float CenterY)>();
+
+        for (var i = 0; i < ocrLines.Count; i++)
+        {
+            var line = ocrLines[i];
+            if (line is null || string.IsNullOrWhiteSpace(line.Text) || line.BoundingBox.Width <= 0f || line.BoundingBox.Height <= 0f)
+            {
+                continue;
+            }
+
+            var centerY = line.BoundingBox.Y + (line.BoundingBox.Height * 0.5f);
+            var slot = ClassifyLabelOnlySummaryLine(line.Text);
+            if (slot != VerticalSummarySlotKind.None)
+            {
+                labelEntries.Add((i, slot, line.Text, line.BoundingBox, centerY));
+                continue;
+            }
+
+            if (TryExtractStrictStandaloneLineAmount(line.Text, allowZero: true, out var val, out _, out var rawToken) &&
+                val.HasValue && rawToken is not null)
+            {
+                amountEntries.Add((i, val.Value, rawToken, line.BoundingBox, centerY));
+            }
+        }
+
+        if (labelEntries.Count == 0 || amountEntries.Count == 0)
+        {
+            return false;
+        }
+
+        bool recovered = false;
+        var usedAmountIndices = new HashSet<int>();
+
+        foreach (var label in labelEntries)
+        {
+            bool needsField = label.Kind switch
+            {
+                VerticalSummarySlotKind.Subtotal => !receipt.Subtotal.HasValue,
+                VerticalSummarySlotKind.Tax => !receipt.TaxAmount.HasValue && receipt.DocumentType != ReceiptDocumentType.ReciboPorHonorarios,
+                VerticalSummarySlotKind.Total => !receipt.Total.HasValue,
+                _ => false
+            };
+
+            if (!needsField)
+            {
+                continue;
+            }
+
+            int bestAmtIdx = -1;
+            float bestDeltaY = float.MaxValue;
+            decimal bestVal = 0m;
+            string bestRaw = string.Empty;
+
+            foreach (var amt in amountEntries)
+            {
+                if (usedAmountIndices.Contains(amt.Index))
+                {
+                    continue;
+                }
+
+                // El importe debe estar estrictamente a la derecha de la etiqueta
+                if (amt.Box.X <= label.Box.X + (label.Box.Width * 0.4f))
+                {
+                    continue;
+                }
+
+                var maxVertTol = Math.Max(10f, Math.Max(label.Box.Height, amt.Box.Height) * 0.90f);
+                var deltaY = Math.Abs(amt.CenterY - label.CenterY);
+                if (deltaY > maxVertTol || deltaY >= bestDeltaY)
+                {
+                    continue;
+                }
+
+                // Verificar exclusividad vertical: ninguna otra etiqueta de resumen (incluidas Exonerada/ICBPER/Redondeo)
+                // puede estar más cerca verticalmente de este importe.
+                bool anotherLabelCloser = labelEntries.Any(other =>
+                    other.Index != label.Index &&
+                    Math.Abs(amt.CenterY - other.CenterY) < deltaY - 1.0f);
+
+                if (anotherLabelCloser)
+                {
+                    continue;
+                }
+
+                if (label.Kind == VerticalSummarySlotKind.Total && amt.Value <= 0m)
+                {
+                    continue;
+                }
+
+                bestDeltaY = deltaY;
+                bestAmtIdx = amt.Index;
+                bestVal = amt.Value;
+                bestRaw = amt.RawToken;
+            }
+
+            if (bestAmtIdx < 0)
+            {
+                continue;
+            }
+
+            usedAmountIndices.Add(bestAmtIdx);
+
+            // Evitar enteros >= 100 sin separador decimal como IGV sin evidencia
+            if (label.Kind == VerticalSummarySlotKind.Tax &&
+                !bestRaw.Contains('.') && !bestRaw.Contains(',') && bestVal >= 100m)
+            {
+                continue;
+            }
+
+            switch (label.Kind)
+            {
+                case VerticalSummarySlotKind.Subtotal:
+                    receipt.Subtotal = bestVal;
+                    receipt.FieldConfidences[ReceiptFieldNames.Subtotal] = 0.88;
+                    recovered = true;
+                    break;
+
+                case VerticalSummarySlotKind.Tax:
+                    receipt.TaxAmount = bestVal;
+                    receipt.FieldConfidences[ReceiptFieldNames.TaxAmount] = 0.88;
+                    recovered = true;
+                    break;
+
+                case VerticalSummarySlotKind.Total:
+                    receipt.Total = bestVal;
+                    receipt.FieldConfidences[ReceiptFieldNames.Total] = 0.88;
+                    recovered = true;
+                    break;
+            }
+        }
+
+        return recovered;
+    }
+
+    private static bool HasPositiveNonSubtotalTaxOperations(IReadOnlyList<string> lines)
+    {
+        for (var i = 0; i < lines.Count; i++)
+        {
+            var line = lines[i];
+            var match = NonSubtotalTaxOperationLineRegex().Match(line);
+            if (!match.Success)
+            {
+                continue;
+            }
+
+            var tail = SliceUntilNextSummaryLabel(line, match.Index + match.Length, isTaxLabel: false);
+            if (ExtractStrictAmountFromSegment(tail, allowZero: true, isTaxSegment: false, out var val, out _, out _, out _) &&
+                val is > 0m)
+            {
+                return true;
+            }
+
+            if (i + 1 < lines.Count &&
+                !IsSummaryOrFooterLine(lines[i + 1]) &&
+                TryExtractStrictStandaloneLineAmount(lines[i + 1], allowZero: true, out var nextVal, out _, out _) &&
+                nextVal is > 0m)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool IsFollowedByNonCurrencyWord(string normalized, int endIdx)
+    {
+        if (endIdx < 0 || endIdx >= normalized.Length)
+        {
+            return false;
+        }
+
+        var tail = normalized[endIdx..];
+        var wordMatch = FollowingAlphaWordRegex().Match(tail);
+        if (!wordMatch.Success)
+        {
+            return false;
+        }
+
+        var word = wordMatch.Groups[1].Value;
+        if (word.Equals("SOLES", StringComparison.OrdinalIgnoreCase) ||
+            word.Equals("PEN", StringComparison.OrdinalIgnoreCase) ||
+            word.Equals("USD", StringComparison.OrdinalIgnoreCase) ||
+            word.Equals("EUR", StringComparison.OrdinalIgnoreCase) ||
+            word.Equals("EUROS", StringComparison.OrdinalIgnoreCase) ||
+            word.Equals("DOLARES", StringComparison.OrdinalIgnoreCase) ||
+            word.Equals("DÓLARES", StringComparison.OrdinalIgnoreCase) ||
+            word.Equals("NUEVOS", StringComparison.OrdinalIgnoreCase) ||
+            word.Equals("MN", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        return true;
+    }
+
     private static bool IsEmptyOrQualifierOnlySegment(string segment)
     {
         if (string.IsNullOrWhiteSpace(segment))
@@ -1389,6 +1642,13 @@ public partial class ReceiptParserService : IReceiptParser
                 continue;
             }
 
+            // Al ingresar al bloque de resumen tributario o pie de pagos (Op. Gravadas, Subtotal, IGV, Total, Tipo de pago),
+            // detener la extracción de productos para jamás convertir totales ni medios de pago en ítems.
+            if (IsSummaryOrFooterLine(lines[i]))
+            {
+                break;
+            }
+
             // Limpiar posibles restos de encabezados de columna ("Cant Precio", "Jescripción") si el OCR los unió por inclinación
             var rawLine = StripTableHeaderTokens(lines[i].Trim());
             if (rawLine.Length < 4 ||
@@ -1400,7 +1660,7 @@ public partial class ReceiptParserService : IReceiptParser
                 continue;
             }
 
-            var line = NormalizeNoisyAmountSegment(rawLine);
+            var line = NormalizeNoisyAmountSegment(TrimTrailingDecimalPunctuation(rawLine));
 
             // Patrón 1: Línea tabular completa: "2 [UND] DESCRIPCION DEL PRODUCTO 15.00 30.00"
             var tabularMatch = TabularItemWithUnitAndTotalRegex().Match(line);
@@ -1575,15 +1835,16 @@ public partial class ReceiptParserService : IReceiptParser
             }
         }
 
-        // Patrón 5: Extracción por zona de tabla ("Descripción / Cant / Precio" .. "Op. Gravadas / Subtotal / Total")
-        // Cubre boletas térmicas donde el precio o fracción quedó en otra línea o donde el filtro del escáner borró el precio del ítem.
-        if (items.Count == 0)
+        // Patrón 5: Extracción multi-ítem por zona de tabla ("Descripción / Cant / Precio" .. "Op. Gravadas / Subtotal / Total").
+        // Se ejecuta si no hubo ítems con precio O si quedaron líneas de productos en la zona de tabla sin absorber
+        // (p. ej. un ítem cuyo precio impreso era ilegible junto a otros ítems sí leídos).
+        var tableZoneItems = TryExtractTableZoneItems(lines, receiptTotal);
+        if (tableZoneItems.Count > 0 &&
+            (items.Count == 0 ||
+             (tableZoneItems.Count > items.Count &&
+              tableZoneItems.Count(it => it.TotalPrice > 0m) >= items.Count(it => it.TotalPrice > 0m))))
         {
-            var tableZoneItems = TryExtractTableZoneItems(lines, receiptTotal);
-            if (tableZoneItems.Count > 0)
-            {
-                items.AddRange(tableZoneItems);
-            }
+            items = tableZoneItems;
         }
 
         if (items.Count > 0)
@@ -1610,33 +1871,44 @@ public partial class ReceiptParserService : IReceiptParser
         string currentDescription,
         HashSet<int> consumedLines)
     {
-        // 1. Buscar hacia arriba (líneas anteriores inmediatas que pertenecen a la primera parte del nombre del producto, ej. "BRONCO VELAMOX NF" encima de "500MG/8MG CAP CJAX50 PLCO F10 9.00")
-        var prefixParts = new List<string>();
-        var prevIdx = currentIndex - 1;
-        while (prevIdx >= 0 && !consumedLines.Contains(prevIdx) && IsWrappedDescriptionContinuation(lines[prevIdx]))
+        // 1. Buscar hacia arriba (máximo 1 línea inmediata anterior) ÚNICAMENTE cuando la línea actual
+        // comienza como una continuación/especificación técnica (ej. "500MG/8MG CAP CJAX50 PLCO F10 9.00" debajo de "BRONCO VELAMOX NF"),
+        // evitando absorber el producto anterior cuando la línea actual ya contiene su propio nombre de producto.
+        var combined = currentDescription;
+        if (StartsLikeSpecOrDosageContinuation(currentDescription))
         {
-            var cleanedPrev = CleanItemDescription(NormalizeProductOcrTypos(StripTableHeaderTokens(lines[prevIdx])));
-            if (cleanedPrev.Length >= 2)
+            var prevIdx = currentIndex - 1;
+            if (prevIdx >= 0 &&
+                !consumedLines.Contains(prevIdx) &&
+                IsWrappedDescriptionContinuation(lines[prevIdx]) &&
+                !HasClosedItemTail(lines[prevIdx]))
             {
-                prefixParts.Insert(0, cleanedPrev);
-                consumedLines.Add(prevIdx);
+                var cleanedPrev = CleanItemDescription(NormalizeProductOcrTypos(StripTableHeaderTokens(lines[prevIdx])));
+                if (cleanedPrev.Length >= 2)
+                {
+                    combined = $"{cleanedPrev} {combined}";
+                    consumedLines.Add(prevIdx);
+                }
             }
-
-            prevIdx--;
         }
 
-        var combined = prefixParts.Count > 0
-            ? $"{string.Join(" ", prefixParts)} {currentDescription}"
-            : currentDescription;
-
-        // 2. Buscar hacia abajo (líneas siguientes inmediatas que son continuación envuelta de la descripción, ej. "500MG/8MG CAP CJAX50 PLCO" debajo de "BRONCO VELAMOX NF F10 9.00")
-        while (currentIndex + 1 < lines.Count && !consumedLines.Contains(currentIndex + 1) && IsWrappedDescriptionContinuation(lines[currentIndex + 1]))
+        // 2. Buscar hacia abajo (máximo 2 líneas de continuación envuelta), deteniéndose inmediatamente
+        // si el ítem ya cerró con una cola de empaque/laboratorio (ej. CAJX60 GABLAN, TAB CAJX10 PLCO, MEDIFARMA, FCO.X15ML LABO)
+        // para jamás absorber el siguiente producto de la boleta.
+        int appendedCount = 0;
+        while (appendedCount < 2 &&
+               currentIndex + 1 < lines.Count &&
+               !consumedLines.Contains(currentIndex + 1) &&
+               !HasClosedItemTail(combined) &&
+               IsWrappedDescriptionContinuation(lines[currentIndex + 1]) &&
+               IsLikelyContinuationOfItem(combined, lines[currentIndex + 1], appendedCount))
         {
             var cleanedNext = CleanItemDescription(NormalizeProductOcrTypos(StripTableHeaderTokens(lines[currentIndex + 1])));
             if (cleanedNext.Length >= 2)
             {
                 combined = $"{combined} {cleanedNext}";
                 consumedLines.Add(currentIndex + 1);
+                appendedCount++;
             }
 
             currentIndex++;
@@ -1645,8 +1917,60 @@ public partial class ReceiptParserService : IReceiptParser
         return combined;
     }
 
+    private static bool ShouldAdoptSpatialItems(IReadOnlyList<ReceiptItem> spatialItems, IReadOnlyList<ReceiptItem> textItems)
+    {
+        if (spatialItems.Count == 0)
+        {
+            return false;
+        }
+
+        if (textItems.Count == 0)
+        {
+            return true;
+        }
+
+        int spatialPriced = spatialItems.Count(it => it.TotalPrice > 0m);
+        int textPriced = textItems.Count(it => it.TotalPrice > 0m);
+
+        // Adoptar el segmentado espacial cuando recupera más productos individuales distintos sin perder precios ya leídos,
+        // o cuando conserva la misma cantidad de productos pero recupera más precios explícitos.
+        if (spatialItems.Count > textItems.Count && spatialPriced >= textPriced)
+        {
+            return true;
+        }
+
+        if (spatialItems.Count == textItems.Count && spatialPriced > textPriced)
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static List<ReceiptItem> TryExtractTableZoneItemsWithBounds(
+        IReadOnlyList<OcrLine> ocrLines,
+        decimal? receiptTotal)
+    {
+        if (ocrLines.Count == 0)
+        {
+            return [];
+        }
+
+        var lineTexts = ocrLines.Select(l => l.Text?.Trim() ?? string.Empty).ToList();
+        var boxes = ocrLines.Select(l => l.BoundingBox).ToList();
+        return ExtractTableZoneItemsCore(lineTexts, boxes, receiptTotal);
+    }
+
     private static List<ReceiptItem> TryExtractTableZoneItems(
         IReadOnlyList<string> lines,
+        decimal? receiptTotal)
+    {
+        return ExtractTableZoneItemsCore(lines, null, receiptTotal);
+    }
+
+    private static List<ReceiptItem> ExtractTableZoneItemsCore(
+        IReadOnlyList<string> lines,
+        IReadOnlyList<OcrBoundingBox>? boxes,
         decimal? receiptTotal)
     {
         var result = new List<ReceiptItem>();
@@ -1658,15 +1982,12 @@ public partial class ReceiptParserService : IReceiptParser
         var headerEndIdx = -1;
         for (var i = 0; i < lines.Count; i++)
         {
-            if (ItemTableHeaderRegex().IsMatch(lines[i]))
+            var trimmed = lines[i].Trim();
+            if (ItemTableHeaderRegex().IsMatch(trimmed))
             {
                 headerEndIdx = i;
             }
-            else if (headerEndIdx >= 0 && i - headerEndIdx <= 1 && ItemTableHeaderRegex().IsMatch(lines[i]))
-            {
-                headerEndIdx = i;
-            }
-            else if (headerEndIdx >= 0 && i > headerEndIdx)
+            else if (headerEndIdx >= 0 && i - headerEndIdx > 2)
             {
                 break;
             }
@@ -1684,7 +2005,7 @@ public partial class ReceiptParserService : IReceiptParser
         }
 
         // Si el encabezado de la tabla ("Descripción | Cant | Precio") estaba recortado o ilegible,
-        // delimitar el inicio de la zona de ítems justo después de la última línea de datos del cliente/documento (Dirección, DNI, Cliente, Serie-Número, Fecha)
+        // delimitar el inicio de la zona de ítems justo después de la última línea de datos del cliente/documento.
         if (headerEndIdx < 0 && footerStartIdx > 1)
         {
             for (var i = 0; i < footerStartIdx; i++)
@@ -1701,92 +2022,363 @@ public partial class ReceiptParserService : IReceiptParser
             return result;
         }
 
-        var descParts = new List<string>();
-        decimal? detectedZonePrice = null;
-        string? detectedUnit = null;
+        // Calcular espaciado vertical típico entre líneas dentro de la zona de tabla (si hay BoundingBox)
+        float medianDeltaY = 0f;
+        if (boxes is not null)
+        {
+            var deltas = new List<float>();
+            float prevY = -1f;
+            for (var i = headerEndIdx + 1; i < footerStartIdx; i++)
+            {
+                var t = StripTableHeaderTokens(lines[i].Trim());
+                if (t.Length < 3 || !t.Any(char.IsLetter) || boxes[i].Height <= 0f)
+                {
+                    continue;
+                }
+
+                var y = boxes[i].Y;
+                if (prevY >= 0f && y > prevY + 4f)
+                {
+                    deltas.Add(y - prevY);
+                }
+
+                prevY = y;
+            }
+
+            if (deltas.Count >= 2)
+            {
+                deltas.Sort();
+                medianDeltaY = deltas[deltas.Count / 2];
+            }
+        }
+
+        var itemStartLines = new List<int>();
+        var itemLastLineIdx = new List<int>();
+        var itemContinuationCount = new List<int>();
 
         for (var i = headerEndIdx + 1; i < footerStartIdx; i++)
         {
             var raw = StripTableHeaderTokens(lines[i].Trim());
             if (string.IsNullOrWhiteSpace(raw) ||
                 ItemTableHeaderRegex().IsMatch(raw) ||
-                CustomerOrDocHeaderEndRegex().IsMatch(raw))
+                CustomerOrDocHeaderEndRegex().IsMatch(raw) ||
+                IsNonItemLine(raw) ||
+                IsHeaderNoiseLine(raw))
             {
                 continue;
             }
 
-            // Si es un monto suelto en la zona de ítems (ej. "9 00" o "9.00")
-            var singlePrice = ExtractSingleAmountInLine(raw, allowNoisyOcrDigits: true);
-            if (singlePrice is > 0)
+            var cleanedRaw = TrimTrailingDecimalPunctuation(raw);
+            var normalized = NormalizeNoisyAmountSegment(cleanedRaw);
+
+            // Descartar tokens numéricos sueltos sin descripción (ej. "1990", "600", "50", "s 70")
+            // para no confundir ruido o enteros sin decimal con un producto nuevo ni inventar precios.
+            if (!raw.Any(char.IsLetter) || raw.Count(char.IsLetter) < 2)
             {
-                // Si el número suelto en realidad pertenece a la primera línea de resumen justo debajo (ej. Op. Gravadas = 7.63), no tomarlo como precio total si tenemos receiptTotal
-                if (i == footerStartIdx - 1 && receiptTotal is > 0 && Math.Abs(singlePrice.Value - receiptTotal.Value) > 0.25m)
+                // Si es un precio decimal explícito suelto (ej. "9.00") inmediatamente después de un ítem sin precio,
+                // asociarlo únicamente si está en la misma banda vertical (BoundingBox) o si no hay otros ítems.
+                if (TryExtractStrictStandaloneLineAmount(cleanedRaw, allowZero: false, out var standalonePrice, out _, out var tok) &&
+                    standalonePrice is > 0m &&
+                    tok is not null && (tok.Contains('.') || tok.Contains(',')) &&
+                    result.Count > 0 && result[^1].TotalPrice <= 0m)
                 {
-                    continue;
+                    bool geometricallyAligned = boxes is null ||
+                        Math.Abs((boxes[i].Y + boxes[i].Height * 0.5f) -
+                                 (boxes[itemStartLines[^1]].Y + boxes[itemStartLines[^1]].Height * 0.5f)) <=
+                        Math.Max(14f, boxes[itemStartLines[^1]].Height * 0.95f);
+
+                    if (geometricallyAligned)
+                    {
+                        result[^1].TotalPrice = standalonePrice.Value;
+                        result[^1].UnitPrice = result[^1].Quantity > 0m
+                            ? Math.Round(standalonePrice.Value / result[^1].Quantity, 2)
+                            : standalonePrice.Value;
+                        result[^1].Confidence = 0.85;
+                    }
                 }
 
-                detectedZonePrice = singlePrice.Value;
                 continue;
             }
 
-            // Si es un código de fracción farmacéutica suelto (ej. "F10", "Fio", "F 10")
+            // Código de fracción suelto (ej. "F10"): asociar al ítem actual si existe
             if (StandaloneFractionCodeRegex().IsMatch(raw))
             {
-                detectedUnit = NormalizeFractionToken(raw);
+                if (result.Count > 0 && string.Equals(result[^1].Unit, "UND", StringComparison.OrdinalIgnoreCase))
+                {
+                    result[^1].Unit = NormalizeFractionToken(raw);
+                }
+
                 continue;
             }
 
-            // Si la línea contiene fracción + precio juntos (ej. "F10 9.00" o "F10 9 00")
-            var normalized = NormalizeNoisyAmountSegment(raw);
-            var priceInLine = ExtractLastAmountInLine(normalized, allowNoisyOcrDigits: true);
-            if (priceInLine is > 0)
+            // Intentar parsear la línea como ítem explícito con precio (Patrones 1, 2, 3, 4, 4B)
+            if (TryParseSinglePricedItemLine(normalized, out var pricedItem))
             {
-                detectedZonePrice ??= priceInLine.Value;
-                normalized = MoneyAmountRegex().Replace(normalized, " ").Trim();
-            }
-
-            if (StandaloneFractionCodeRegex().IsMatch(normalized))
-            {
-                detectedUnit ??= NormalizeFractionToken(normalized);
+                result.Add(pricedItem);
+                itemStartLines.Add(i);
+                itemLastLineIdx.Add(i);
+                itemContinuationCount.Add(0);
                 continue;
             }
 
-            normalized = TrailingFractionCodeRegex().Replace(normalized, m =>
+            // Línea de texto sin precio explícito en esta línea: determinar si es continuación envuelta del ítem anterior
+            // o el inicio de un nuevo producto individual.
+            string? detectedUnit = null;
+            var withoutFrac = TrailingFractionCodeRegex().Replace(normalized, m =>
             {
                 detectedUnit ??= NormalizeFractionToken(m.Groups[1].Value);
                 return " ";
             }).Trim();
 
-            var cleanedPart = CleanItemDescription(NormalizeProductOcrTypos(normalized));
-            if (cleanedPart.Length >= 3 &&
-                cleanedPart.Count(char.IsLetter) >= 2 &&
-                !IsNonItemLine(cleanedPart) &&
-                !ItemTableHeaderRegex().IsMatch(cleanedPart) &&
-                !CustomerOrDocHeaderEndRegex().IsMatch(cleanedPart))
+            var cleanedDesc = CleanItemDescription(NormalizeProductOcrTypos(withoutFrac));
+            if (cleanedDesc.Length < 3 || cleanedDesc.Count(char.IsLetter) < 2)
             {
-                descParts.Add(cleanedPart);
+                continue;
+            }
+
+            bool attachToPrevious = false;
+            if (result.Count > 0)
+            {
+                var prevItem = result[^1];
+                var prevLastIdx = itemLastLineIdx[^1];
+                var prevContCount = itemContinuationCount[^1];
+
+                bool prevClosed = HasClosedItemTail(prevItem.Description);
+                bool widerGap = false;
+                if (boxes is not null && medianDeltaY > 0f && boxes[i].Height > 0f && boxes[prevLastIdx].Height > 0f)
+                {
+                    float gap = boxes[i].Y - boxes[prevLastIdx].Y;
+                    // Si la separación vertical supera claramente el interlineado envuelto típico, inicia un nuevo producto.
+                    if (gap > medianDeltaY * 1.12f)
+                    {
+                        widerGap = true;
+                    }
+                }
+
+                if (!prevClosed &&
+                    !widerGap &&
+                    prevContCount < 2 &&
+                    IsLikelyContinuationOfItem(prevItem.Description, cleanedDesc, prevContCount))
+                {
+                    attachToPrevious = true;
+                }
+            }
+
+            if (attachToPrevious)
+            {
+                result[^1].Description = $"{result[^1].Description} {cleanedDesc}".Trim();
+                if (detectedUnit is not null && string.Equals(result[^1].Unit, "UND", StringComparison.OrdinalIgnoreCase))
+                {
+                    result[^1].Unit = detectedUnit;
+                }
+
+                itemLastLineIdx[^1] = i;
+                itemContinuationCount[^1]++;
+            }
+            else
+            {
+                result.Add(new ReceiptItem
+                {
+                    Quantity = 1m,
+                    Unit = detectedUnit ?? "UND",
+                    Description = cleanedDesc,
+                    UnitPrice = 0m,
+                    TotalPrice = 0m,
+                    Confidence = 0.72
+                });
+                itemStartLines.Add(i);
+                itemLastLineIdx.Add(i);
+                itemContinuationCount.Add(0);
             }
         }
 
-        if (descParts.Count == 0)
+        // Caso especial comprobante de 1 solo producto sin precio impreso en la línea del ítem pero con Total único:
+        // No inventar precios en comprobantes multi-ítem (>= 2 productos); conservar 0.00 en ítems cuyo precio fue ilegible.
+        return result;
+    }
+
+    private static bool TryParseSinglePricedItemLine(string normalizedLine, out ReceiptItem item)
+    {
+        item = null!;
+
+        // Patrón 1: "2 [UND] DESCRIPCION 15.00 30.00"
+        var tabularMatch = TabularItemWithUnitAndTotalRegex().Match(normalizedLine);
+        if (tabularMatch.Success &&
+            TryParseDecimal(tabularMatch.Groups[1].Value, out var qty1) &&
+            TryParseDecimal(tabularMatch.Groups[4].Value, out var unitPrice1) &&
+            TryParseDecimal(tabularMatch.Groups[5].Value, out var totalPrice1) &&
+            qty1 > 0 && totalPrice1 > 0)
         {
-            return result;
+            var unit = string.IsNullOrWhiteSpace(tabularMatch.Groups[2].Value) ? "UND" : tabularMatch.Groups[2].Value.ToUpperInvariant();
+            var desc = CleanItemDescription(tabularMatch.Groups[3].Value);
+            if (desc.Length >= 2 && !IsNonItemLine(desc))
+            {
+                var mathMatches = Math.Abs((qty1 * unitPrice1) - totalPrice1) <= 0.15m;
+                item = new ReceiptItem
+                {
+                    Quantity = qty1,
+                    Unit = unit,
+                    Description = NormalizeProductOcrTypos(desc),
+                    UnitPrice = unitPrice1,
+                    TotalPrice = totalPrice1,
+                    Confidence = mathMatches ? 0.95 : 0.82
+                };
+                return true;
+            }
         }
 
-        var finalPrice = detectedZonePrice ?? (receiptTotal is > 0 ? receiptTotal.Value : 0m);
-        var fullDescription = string.Join(" ", descParts);
-
-        result.Add(new ReceiptItem
+        // Patrón 3: "1 MENU EJECUTIVO 18.00"
+        var simpleQtyMatch = SimpleQtyDescriptionTotalRegex().Match(normalizedLine);
+        if (simpleQtyMatch.Success &&
+            TryParseDecimal(simpleQtyMatch.Groups[1].Value, out var qty3) &&
+            TryParseDecimal(simpleQtyMatch.Groups[4].Value, out var amount3) &&
+            qty3 > 0 && qty3 <= 500 && amount3 > 0)
         {
-            Quantity = 1m,
-            Unit = detectedUnit ?? "UND",
-            Description = fullDescription,
-            UnitPrice = finalPrice,
-            TotalPrice = finalPrice,
-            Confidence = finalPrice > 0 ? 0.90 : 0.75
-        });
+            var unit = string.IsNullOrWhiteSpace(simpleQtyMatch.Groups[2].Value) ? "UND" : simpleQtyMatch.Groups[2].Value.ToUpperInvariant();
+            var desc = CleanItemDescription(simpleQtyMatch.Groups[3].Value);
+            if (desc.Length >= 3 && desc.Any(char.IsLetter) && !IsNonItemLine(desc) && !IsHeaderNoiseLine(desc))
+            {
+                item = new ReceiptItem
+                {
+                    Quantity = qty3,
+                    Unit = unit,
+                    Description = NormalizeProductOcrTypos(desc),
+                    UnitPrice = Math.Round(amount3 / qty3, 2),
+                    TotalPrice = amount3,
+                    Confidence = 0.88
+                };
+                return true;
+            }
+        }
 
-        return result;
+        // Patrón 4: "DESCRIPCION [F10 | cant] [unitP] totalP"
+        var descFirstMatch = DescriptionFirstItemRegex().Match(normalizedLine);
+        if (descFirstMatch.Success &&
+            TryParseDecimal(descFirstMatch.Groups[4].Value, out var totalPrice4) &&
+            totalPrice4 > 0)
+        {
+            var desc = CleanItemDescription(descFirstMatch.Groups[1].Value);
+            if (desc.Length >= 3 && desc.Any(char.IsLetter) && !IsNonItemLine(desc) && !IsHeaderNoiseLine(desc) && !IsSummaryOrFooterLine(desc))
+            {
+                var qtyToken = descFirstMatch.Groups[2].Value.Trim();
+                decimal qty4 = 1m;
+                string? unit4 = null;
+
+                if (qtyToken.StartsWith('F') || qtyToken.StartsWith('f'))
+                {
+                    unit4 = NormalizeFractionToken(qtyToken);
+                    qty4 = 1m;
+                }
+                else if (TryParseDecimal(qtyToken, out var parsedQty4) && parsedQty4 > 0 && parsedQty4 <= 500)
+                {
+                    qty4 = parsedQty4;
+                }
+
+                decimal unitPrice4 = descFirstMatch.Groups[3].Success &&
+                                     TryParseDecimal(descFirstMatch.Groups[3].Value, out var explicitUnit4) &&
+                                     explicitUnit4 > 0
+                    ? explicitUnit4
+                    : Math.Round(totalPrice4 / qty4, 2);
+
+                item = new ReceiptItem
+                {
+                    Quantity = qty4,
+                    Unit = unit4 ?? "UND",
+                    Description = NormalizeProductOcrTypos(desc),
+                    UnitPrice = unitPrice4,
+                    TotalPrice = totalPrice4,
+                    Confidence = 0.92
+                };
+                return true;
+            }
+        }
+
+        // Patrón 4B: "DESCRIPCION totalP"
+        var descPriceMatch = DescriptionWithTrailingPriceRegex().Match(normalizedLine);
+        if (descPriceMatch.Success &&
+            TryParseDecimal(descPriceMatch.Groups[2].Value, out var totalPrice4B) &&
+            totalPrice4B > 0)
+        {
+            var rawDesc = descPriceMatch.Groups[1].Value.Trim();
+            string? unit4B = null;
+            rawDesc = TrailingFractionCodeRegex().Replace(rawDesc, m =>
+            {
+                unit4B ??= NormalizeFractionToken(m.Groups[1].Value);
+                return " ";
+            }).Trim();
+
+            var desc4B = CleanItemDescription(rawDesc);
+            if (desc4B.Length >= 3 &&
+                desc4B.Count(char.IsLetter) >= 3 &&
+                !IsNonItemLine(desc4B) &&
+                !IsHeaderNoiseLine(desc4B) &&
+                !IsSummaryOrFooterLine(desc4B) &&
+                !ItemTableHeaderRegex().IsMatch(desc4B) &&
+                !CustomerOrDocHeaderEndRegex().IsMatch(desc4B))
+            {
+                item = new ReceiptItem
+                {
+                    Quantity = 1m,
+                    Unit = unit4B ?? "UND",
+                    Description = NormalizeProductOcrTypos(desc4B),
+                    UnitPrice = totalPrice4B,
+                    TotalPrice = totalPrice4B,
+                    Confidence = 0.88
+                };
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static string TrimTrailingDecimalPunctuation(string line)
+    {
+        if (string.IsNullOrWhiteSpace(line))
+        {
+            return string.Empty;
+        }
+
+        return TrailingPriceNoisePunctuationRegex().Replace(line, "$1");
+    }
+
+    private static bool StartsLikeSpecOrDosageContinuation(string text)
+    {
+        return LeadingDosageOrPackagingRegex().IsMatch(text.TrimStart());
+    }
+
+    private static bool HasClosedItemTail(string description)
+    {
+        return ClosedItemPackagingTailRegex().IsMatch(description);
+    }
+
+    private static bool IsLikelyContinuationOfItem(string existingDescription, string candidateLine, int alreadyAppendedCount)
+    {
+        if (alreadyAppendedCount >= 2 || string.IsNullOrWhiteSpace(candidateLine))
+        {
+            return false;
+        }
+
+        var trimmed = candidateLine.Trim();
+
+        // Si la línea candidata empieza claramente con presentación/empaque/laboratorio o continuación de caja/frasco, pertenece al ítem previo
+        if (LeadingDosageOrPackagingRegex().IsMatch(trimmed))
+        {
+            return true;
+        }
+
+        // Si el ítem previo aún tiene una sola línea y la línea candidata es una continuación textual sin concentración nueva
+        // tipo "5MG"/"200MG"/"3CC" (ej. nombre de laboratorio o segunda línea descriptiva "TOSTADO OSCURO ORGANICO"),
+        // pertenece al mismo ítem.
+        if (alreadyAppendedCount == 0 &&
+            trimmed.Length <= 36 &&
+            !ContainsProductDosagePatternRegex().IsMatch(trimmed) &&
+            !trimmed.Contains("CAJX", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        return false;
     }
 
     private static string StripTableHeaderTokens(string line)
@@ -2205,6 +2797,15 @@ public partial class ReceiptParserService : IReceiptParser
                 bool hasDec = candidateToken.Contains('.') || candidateToken.Contains(',');
                 var beforeToken = normalized[..match.Index];
                 bool hasCurr = TrailingCurrencyBeforeTokenRegex().IsMatch(beforeToken);
+
+                // Evitar que un carácter OCR confundido con número entero antes de una palabra de etiqueta
+                // (ej. "Total 8 pagur") se interprete como importe monetario, sin descartar importes enteros válidos
+                // ("SUBTOTAL 100", "TOTAL S/ 50", "TOTAL 50 SOLES", "IGV 0").
+                if (!hasDec && !hasCurr && IsFollowedByNonCurrencyWord(normalized, endIdx))
+                {
+                    continue;
+                }
+
                 validTokens.Add((parsed, candidateToken, match.Index, hasDec, hasCurr));
 
                 if (!isTaxSegment)
@@ -3892,17 +4493,20 @@ public partial class ReceiptParserService : IReceiptParser
     [GeneratedRegex(@"(?:(?<![A-Za-z])USD(?=\b|\d)|US\$|\bD[OÓ]LARES(?:\s+AMERICANOS)?\b)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex UsdCurrencyRegex();
 
-    [GeneratedRegex(@"(?:(?<![A-Za-z])PEN(?=\b|\d)|\bSOLES\b|S/(?!N\b)\.?|SI\.|S1\.|5/\.)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"(?:(?<![A-Za-z])PEN(?=\b|\d)|\bSOLES\b|S/(?!N\b)\.?|SI\.|S1\.|5/\.|(?<![A-Za-z0-9])S[;:,'](?=\s+\d))", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex PenCurrencyRegex();
 
     [GeneratedRegex(@"(?:€|£|R\$|\b(?:EUR|EUROS?|GBP|CLP|BRL|MXN|COP|ARS|BOB)\b)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex UnsupportedCurrencyRegex();
 
-    [GeneratedRegex(@"(?:OP(?:ERACIONES?)?[.\-\s]*GRAV(?:ADAS?|ACLAS?|ADA|\.)?|OPERACI[OÓ]N\s+GRAVADA|BASE\s+IMPONIBLE|SUB\s*[-]?\s*TOTAL|VALOR\s+(?:DE\s+)?VENTA|MONTO\s+NETO|\bNETO\b)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"(?:OP(?:ERACI[OÓ]N(?:ES)?)?[.\-\s,:]*G[RL1]AV(?:AD[AOUEI]?S?|ACLAS?|ADT[I1]?S|A\.?|\.)?|BASE\s+IMP(?:ONIBLE|\.)?|SUB\s*[-]?\s*T[O0]TAL|VAL[O0]R\s+(?:DE\s+)?VENTA|MONTO\s+NETO|\bNETO\b)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex SubtotalLineRegex();
 
-    [GeneratedRegex(@"(?:OP(?:ERACIONES?)?[.\-\s]*GRAV(?:ADAS?|ACLAS?|ADA|\.)?|OPERACI[OÓ]N\s+GRAVADA|BASE\s+IMPONIBLE|SUB\s*[-]?\s*TOTAL|VALOR\s+(?:DE\s+)?VENTA)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"(?:OP(?:ERACI[OÓ]N(?:ES)?)?[.\-\s,:]*G[RL1]AV(?:AD[AOUEI]?S?|ACLAS?|ADT[I1]?S|A\.?|\.)?|BASE\s+IMP(?:ONIBLE|\.)?|SUB\s*[-]?\s*T[O0]TAL|VAL[O0]R\s+(?:DE\s+)?VENTA)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex HighPrioritySubtotalRegex();
+
+    [GeneratedRegex(@"(?:BASE\s+IMP(?:ONIBLE|\.)?|SUB\s*[-]?\s*T[O0]TAL|VAL[O0]R\s+(?:DE\s+)?VENTA)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex ExplicitSubtotalOnlyRegex();
 
     [GeneratedRegex(@"(?:EXONERAD|INAFECT|GRATUIT|NO\s+GRAVAD|RETENCI[OÓ]N|PERCEPCI[OÓ]N|DESCUENTO|DSCTO|DCTO)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex NonSubtotalConceptRegex();
@@ -3910,19 +4514,19 @@ public partial class ReceiptParserService : IReceiptParser
     [GeneratedRegex(@"(?:RETENCI[OÓ]N|PERCEPCI[OÓ]N|DETRACCI[OÓ]N|DESCUENTO|DSCTO|DCTO|ICBPER|OTROS\s+(?:TRIBUTOS|CARGOS))", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex NonTaxConceptRegex();
 
-    [GeneratedRegex(@"(?<![A-Za-z0-9])(?:[Iil1]\.?G\.?[VvSs]\.?|[Iil1]\s*\.\s*G\s*\.\s*[Vv]\s*\.?|IMPUESTO\s+GENERAL\s+A\s+LAS\s+VENTAS)(?![A-Za-z])", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"(?<![A-Za-z0-9])(?:[Iil1]\.?G\.?[VvSs]\.?|[Iil1]\s*\.?\s*G\s*\.?\s*[Vv]\s*\.?|IMPUEST[O0]\s+GENERAL\s+A\s+LAS\s+VENTAS)(?![A-Za-z])", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex TaxLineRegex();
 
-    [GeneratedRegex(@"(?:IMP(?:ORTE|\.)?\s+T[O0]TAL|T[O0]TAL\s+NETO(?:\s+(?:RECIBIDO|A\s+PAGAR|A\s+RECIBIR))?|T[O0]TAL\s+A\s+PAGAR|T[O0]TAL\s+VENTA|PRECIO\s+VENTA|T[O0]TAL\s+GENERAL|T[O0]TAL\s+PAGADO|T[O0]TAL\s+(?:POR\s+)?H[O0]N[O0]RARI[O0]S|MONTO\s+T[O0]TAL|T[O0]TAL\s*(?:S/\.?|SI\.?|US\$|\$|PEN|USD)|\bT[O0]TAL\b)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"(?:IMP(?:ORTE|\.)?\s+T[O0]TAL|T[O0]TAL\s+NETO(?:\s+(?:RECIBIDO|A\s+PAGAR|A\s+RECIBIR))?|T[O0]TAL\s+(?:[aá48uo0]\s+)?PAG[AEUO]R|T[O0]TAL\s+VENTA|PRECIO\s+VENTA|T[O0]TAL\s+GENERAL|T[O0]TAL\s+PAGADO|T[O0]TAL\s+(?:POR\s+)?H[O0]N[O0]RARI[O0]S|MONTO\s+T[O0]TAL|T[O0]TAL\s*(?:S/\.?|SI\.?|US\$|\$|PEN|USD)|\bT[O0]TAL\b)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex TotalLineRegex();
 
-    [GeneratedRegex(@"(?:IMP(?:ORTE|\.)?\s+T[O0]TAL|T[O0]TAL\s+NETO(?:\s+(?:RECIBIDO|A\s+PAGAR|A\s+RECIBIR))?|T[O0]TAL\s+A\s+PAGAR|T[O0]TAL\s+VENTA|T[O0]TAL\s+GENERAL)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"(?:IMP(?:ORTE|\.)?\s+T[O0]TAL|T[O0]TAL\s+NETO(?:\s+(?:RECIBIDO|A\s+PAGAR|A\s+RECIBIR))?|T[O0]TAL\s+(?:[aá48uo0]\s+)?PAG[AEUO]R|T[O0]TAL\s+VENTA|T[O0]TAL\s+GENERAL)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex HighestPriorityTotalRegex();
 
     [GeneratedRegex(@"(?:T[O0]TAL\s*(?:S/\.?|SI\.?|US\$|\$|PEN|USD)|PRECIO\s+VENTA|MONTO\s+T[O0]TAL|T[O0]TAL\s+PAGADO|T[O0]TAL\s+(?:POR\s+)?H[O0]N[O0]RARI[O0]S)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex MediumPriorityTotalRegex();
 
-    [GeneratedRegex(@"(?<![A-Za-z0-9])(?:SUB\s*[-]?\s*TOTAL|OP(?:ERACIONES?)?[.\-\s]*GRAV|BASE\s+IMPONIBLE|I\.?\s*G\.?\s*V\.?|IMPUESTO\s+GENERAL\s+A\s+LAS\s+VENTAS|IMP(?:ORTE|\.)?\s+T[O0]TAL|T[O0]TAL\s+NETO|T[O0]TAL\s+A\s+PAGAR|RETENCI[OÓ]N|PERCEPCI[OÓ]N|DESCUENTO|ICBPER|OTROS\s+(?:TRIBUTOS|CARGOS)|T[O0]TAL\b)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"(?<![A-Za-z0-9])(?:SUB\s*[-]?\s*T[O0]TAL|OP(?:ERACI[OÓ]N(?:ES)?)?[.\-\s,:]*G[RL1]AV|BASE\s+IMP(?:ONIBLE|\.)?|VAL[O0]R\s+(?:DE\s+)?VENTA|I\.?\s*G\.?\s*V\.?|IMPUEST[O0]\s+GENERAL\s+A\s+LAS\s+VENTAS|IMP(?:ORTE|\.)?\s+T[O0]TAL|T[O0]TAL\s+NETO|T[O0]TAL\s+(?:[aá48uo0]\s+)?PAG[AEUO]R|RETENCI[OÓ]N|PERCEPCI[OÓ]N|DESCUENTO|ICBPER|OTROS\s+(?:TRIBUTOS|CARGOS)|T[O0]TAL\b)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex NextSummaryKeywordRegex();
 
     [GeneratedRegex(@"^\s*T[O0]TAL\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
@@ -3949,8 +4553,20 @@ public partial class ReceiptParserService : IReceiptParser
     [GeneratedRegex(@"\b(?:YAPE|PLIN|PAGOS?\s+REALIZADOS?)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex PaymentLineRegex();
 
-    [GeneratedRegex(@"(?:\b[DJ]?ESCR?IPCI[OÓ]?N?\b|\bDESCIPCI[OÓ]?N?\b|\b(?:[C']?ANT(?:IDAD|\.)?|CUL)\s+PR[EIOCU]CI[O0]\b|\bP\.?\s*UNIT(?:ARIO)?\b|\bVALOR\s+UNIT\b|^\s*(?:[C']?ANT(?:IDAD|\.)?|PR[EIOCU]CI[O0]|PIECIO|IMPORTE|DETALLE)\s*$)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"(?:\b[DJ)]?ES?CR?IPCI[OÓ]?N?\b|\)PCRIPCI[OÓ]N|\bDESCIPCI[OÓ]?N?\b|\b(?:[C'eE¿""]?\s*ANT(?:IDAD|\.)?|CUL)\s+P?[IRJE]?[EIOCU]?CI[O0]\b|\bEANT\s+(?:ECIO|PJCCIO)\b|\bP\.?\s*UNIT(?:ARIO)?\b|\bVALOR\s+UNIT\b|^\s*(?:[C']?ANT(?:IDAD|\.)?|ANT|PR[EIOCU]CI[O0]|PIECIO|IMPORTE|DETALLE)\s*$)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex ItemTableHeaderRegex();
+
+    [GeneratedRegex(@"(\d+(?:[.,]\d{3})*[.,]\d{2})[.,;}\])]+\s*$", RegexOptions.CultureInvariant)]
+    private static partial Regex TrailingPriceNoisePunctuationRegex();
+
+    [GeneratedRegex(@"^(?:['""*\-.\s]*(?:T|I'|r)?AB\b|['""*\-.\s]*CAP\b|['""*\-.\s]*AMP\b|['""*\-.\s]*(?:C|['*])?AJ\.?X|['""*\-.\s]*CJAX|['""*\-.\s]*FCO\.?|['""*\-.\s]*FRASCO\b|['""*\-.\s]*BLIST|['""*\-.\s]*SOB\b|\d+(?:[.,]\d+)?\s*(?:MG|ML|GR|MCG|CC)\b)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex LeadingDosageOrPackagingRegex();
+
+    [GeneratedRegex(@"(?:(?:C|['*])?AJ\.?X[0-9IOl(]{1,3}\s+[A-Z0-9.]{3,}|CJAX\d+\s+[A-Z]{2,}|FCO\.?X?[0-9Iil.]+(?:S?ML)\s+[A-Z]{2,}|\b(?:PL\.?CO|PT\.?CO|GABLAN|OABLAN|GABI\.AN|GARLAN|MEDIFARMA|MEDFARMA|LABO)\b)\s*$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex ClosedItemPackagingTailRegex();
+
+    [GeneratedRegex(@"\b\d+\s*(?:MG|SMG|MCG|ML|CC)\b", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex ContainsProductDosagePatternRegex();
 
     [GeneratedRegex(@"(?:^\s*1?[DJ]?IRECCI[OÓ]N\b|^\s*D\.?N\.?I\.?\b|^\s*CH?[LI]E?NTE\b|^\s*SE[ÑN]OR(?:ES)?\b|\bB[O0]L\s*[EÉÈË]?\s*[TI1L]?\s*[AÁÀÄ]\b|\bFACTURA\s+ELECTR[OÓ]NICA\b|\b[FBE][0O]\d{2}\s*[\-\s]\s*\d{5,8}\b)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex CustomerOrDocHeaderEndRegex();
@@ -3967,8 +4583,14 @@ public partial class ReceiptParserService : IReceiptParser
     [GeneratedRegex(@"\(?\s*\d{1,2}(?:[.,]\d{1,2})?\s*%\s*\)?", RegexOptions.CultureInvariant)]
     private static partial Regex PercentTokenRegex();
 
-    [GeneratedRegex(@"\b(?:SI\.|S1\.|5/\.)\s*", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"(?<![A-Za-z0-9])(?:SI\.|S1\.|5/\.|S[;:,'](?=\s|$|\d))\s*", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex NoisySolesSymbolRegex();
+
+    [GeneratedRegex(@"^\s+([A-Za-zÁÉÍÓÚÑáéíóúñ]{2,})\b", RegexOptions.CultureInvariant)]
+    private static partial Regex FollowingAlphaWordRegex();
+
+    [GeneratedRegex(@"(?:OP(?:ERACI[OÓ]N(?:ES)?)?[.\-\s,:]*(?:EXONERAD|INAFECT|GRATUIT|NO\s+GRAVAD)|EXONERAD[AO]S?|INAFECT[AO]S?|GRATUIT[AO]S?)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    private static partial Regex NonSubtotalTaxOperationLineRegex();
 
     [GeneratedRegex(@"(S/(?!N\b)\.?|US\$|\$|€|£|R\$)(?=[+-]?\d)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex GluedCurrencySymbolPrefixRegex();
@@ -4021,9 +4643,9 @@ public partial class ReceiptParserService : IReceiptParser
     [GeneratedRegex(@"^\s*(\d+(?:[.,]\d{1,3})?)\s+(?:(NIU|UND|UNID|UNI|KG|KGM|GLN|GAL|LTR|LT|PZA|SERV|ZZ)\s+)?([A-Za-zÁÉÍÓÚÑáéíóúñ].+?)\s+(?:S/\.?|SI\.?|US\$|\$)?\s*(\d+(?:[.,]\d{3})*[.,]\d{2})\s*$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex SimpleQtyDescriptionTotalRegex();
 
-    [GeneratedRegex(@"^\s*([A-Za-z0-9ÁÉÍÓÚÑáéíóúñ<].+?)\s+(F\s*[0-9IiLlOo]{1,3}|\d+(?:[.,]\d{1,2})?)\s+(?:(?:S/\.?|SI\.?|US\$|\$)?\s*(\d+(?:[.,]\d{3})*[.,]\d{2})\s+)?(?:S/\.?|SI\.?|US\$|\$)?\s*(\d+(?:[.,]\d{3})*[.,]\d{2})\s*$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"^\s*['"".,*\-]*([A-Za-z0-9ÁÉÍÓÚÑáéíóúñ<].+?)\s+(F\s*[0-9IiLlOo]{1,3}|\d+(?:[.,]\d{1,2})?)\s+(?:(?:S/\.?|SI\.?|US\$|\$)?\s*(\d+(?:[.,]\d{3})*[.,]\d{2})\s+)?(?:S/\.?|SI\.?|US\$|\$)?\s*(\d+(?:[.,]\d{3})*[.,]\d{2})\s*$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex DescriptionFirstItemRegex();
 
-    [GeneratedRegex(@"^\s*([A-Za-z0-9ÁÉÍÓÚÑáéíóúñ<].+?)\s+(?:S/\.?|SI\.?|US\$|\$)?\s*(\d+(?:[.,]\d{3})*[.,]\d{2})\s*$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"^\s*['"".,*\-]*([A-Za-z0-9ÁÉÍÓÚÑáéíóúñ<].+?)\s+(?:S/\.?|SI\.?|US\$|\$)?\s*(\d+(?:[.,]\d{3})*[.,]\d{2})\s*$", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex DescriptionWithTrailingPriceRegex();
 }

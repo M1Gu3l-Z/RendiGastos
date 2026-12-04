@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Threading;
 using RendiGastos.Modelos.Gastos;
 using RendiGastos.Modelos.Rendiciones;
 using RendiGastos.Servicios.Autenticacion;
@@ -72,6 +74,12 @@ public class GastoServicio : IGastoServicio
     private const decimal ImporteMaximoGasto = 999999999.99m;
     private readonly SqliteServicio _sqlite;
     private readonly IAutenticacionServicio _autenticacion;
+    private readonly AlmacenamientoComprobantesServicio _almacenamientoComprobantes;
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> _locksMigracionPorUsuario = new(StringComparer.Ordinal);
+    private readonly object _migracionSync = new();
+    private CancellationTokenSource? _ctsMigracionActiva;
+    private string? _ultimoUidMigracionProgramada;
+    private long _ultimaGenMigracionProgramada;
     private string? _ultimoError;
 
     private sealed class ReglaNegocioGastoException : Exception
@@ -79,10 +87,40 @@ public class GastoServicio : IGastoServicio
         public ReglaNegocioGastoException(string message) : base(message) { }
     }
 
-    public GastoServicio(SqliteServicio sqlite, IAutenticacionServicio autenticacion)
+    public GastoServicio(
+        SqliteServicio sqlite,
+        IAutenticacionServicio autenticacion,
+        AlmacenamientoComprobantesServicio? almacenamientoComprobantes = null)
     {
         _sqlite = sqlite ?? throw new ArgumentNullException(nameof(sqlite));
         _autenticacion = autenticacion ?? throw new ArgumentNullException(nameof(autenticacion));
+        _almacenamientoComprobantes = almacenamientoComprobantes ?? new AlmacenamientoComprobantesServicio();
+
+        if (_autenticacion is AutenticacionServicio authConcreto)
+        {
+            authConcreto.SesionCambiada += OnSesionCambiadaMigracion;
+        }
+    }
+
+    private void OnSesionCambiadaMigracion()
+    {
+        CancellationTokenSource? ctsAnterior;
+        lock (_migracionSync)
+        {
+            ctsAnterior = _ctsMigracionActiva;
+            _ctsMigracionActiva = null;
+            _ultimoUidMigracionProgramada = null;
+            _ultimaGenMigracionProgramada = 0;
+        }
+
+        try
+        {
+            ctsAnterior?.Cancel();
+        }
+        catch
+        {
+            // Ignorar si ya fue liberado.
+        }
     }
 
     public string? UltimoError => _ultimoError;
@@ -415,6 +453,9 @@ public class GastoServicio : IGastoServicio
                 }
             }
 
+            // H-001: Programar migración incremental no bloqueante en segundo plano (1 vez por sesión válida).
+            ProgramarMigracionHistoricaEnSegundoPlano(uid);
+
             return gastos.OrderByDescending(g => g.Fecha).ToList();
         }
         catch (Exception ex)
@@ -500,6 +541,10 @@ public class GastoServicio : IGastoServicio
         if (gasto is null)
             return false;
 
+        string? rutaOriginalImagenEnMemoria = null;
+        string? rutaNuevaPersistidaParaCompensar = null;
+        string? uidCompensacion = null;
+
         try
         {
             _ultimoError = null;
@@ -523,6 +568,7 @@ public class GastoServicio : IGastoServicio
                 _ultimoError = "No se puede guardar el gasto sin una sesión de usuario válida.";
                 return false;
             }
+            uidCompensacion = uid;
 
             if (string.IsNullOrWhiteSpace(gasto.Descripcion))
             {
@@ -573,6 +619,42 @@ public class GastoServicio : IGastoServicio
             {
                 _ultimoError = "La sesión cambió o expiró antes de confirmar el guardado del gasto.";
                 return false;
+            }
+
+            // H-001: Persistir la imagen del comprobante en AppDataDirectory/comprobantes/{uid}/
+            // con verificación de tamaño, contenido real, SHA-256 y renombrado atómico antes de SQLite.
+            if (gasto.Comprobante is not null && !string.IsNullOrWhiteSpace(gasto.Comprobante.ImagenRuta))
+            {
+                rutaOriginalImagenEnMemoria = gasto.Comprobante.ImagenRuta;
+                var resultadoImg = await _almacenamientoComprobantes.PersistirComprobanteDesdeOrigenAsync(
+                    rutaOriginalImagenEnMemoria,
+                    uid);
+
+                if (!resultadoImg.Exito || string.IsNullOrWhiteSpace(resultadoImg.RutaDefinitiva))
+                {
+                    _ultimoError = resultadoImg.MensajeError
+                        ?? "No se pudo almacenar la imagen del comprobante de forma permanente.";
+                    return false;
+                }
+
+                if (!resultadoImg.YaEraPermanente)
+                {
+                    rutaNuevaPersistidaParaCompensar = resultadoImg.RutaDefinitiva;
+                }
+
+                // Revalidar sesión H-008 después de la copia; compensar si la sesión cambió.
+                if (generacionEsperada.HasValue && !EsSesionEsperadaVigente(generacionEsperada.Value, uid))
+                {
+                    if (!string.IsNullOrWhiteSpace(rutaNuevaPersistidaParaCompensar))
+                    {
+                        await CompensarArchivoNuevoSiNoReferenciadoAsync(rutaNuevaPersistidaParaCompensar, uid);
+                        rutaNuevaPersistidaParaCompensar = null;
+                    }
+                    _ultimoError = "La sesión cambió o expiró antes de confirmar el guardado del gasto.";
+                    return false;
+                }
+
+                gasto.Comprobante.ImagenRuta = resultadoImg.RutaDefinitiva;
             }
 
             await _sqlite.EjecutarEnTransaccionAsync(tran =>
@@ -882,22 +964,425 @@ public class GastoServicio : IGastoServicio
 
                     RecalcularRendicionBorradorEnTransaccion(tran, rendicionActualEnBd, uid);
                 }
+
+                // H-001: Confirmar que el comprobante persistido en SQLite apunta al archivo definitivo existente.
+                if (!string.IsNullOrWhiteSpace(rutaNuevaPersistidaParaCompensar) &&
+                    !string.IsNullOrWhiteSpace(gasto.ComprobanteId))
+                {
+                    var compVerificado = tran.Find<Comprobante>(gasto.ComprobanteId);
+                    if (compVerificado is null ||
+                        !string.Equals(compVerificado.ImagenRuta, rutaNuevaPersistidaParaCompensar, StringComparison.Ordinal) ||
+                        !File.Exists(rutaNuevaPersistidaParaCompensar))
+                    {
+                        throw new ReglaNegocioGastoException(
+                            "No se pudo confirmar la referencia definitiva del comprobante en SQLite.");
+                    }
+                }
             });
 
+            rutaNuevaPersistidaParaCompensar = null;
             return true;
         }
         catch (ReglaNegocioGastoException ex)
         {
+            if (gasto.Comprobante is not null && rutaOriginalImagenEnMemoria is not null)
+            {
+                gasto.Comprobante.ImagenRuta = rutaOriginalImagenEnMemoria;
+            }
+            if (!string.IsNullOrWhiteSpace(rutaNuevaPersistidaParaCompensar) && !string.IsNullOrWhiteSpace(uidCompensacion))
+            {
+                await CompensarArchivoNuevoSiNoReferenciadoAsync(rutaNuevaPersistidaParaCompensar, uidCompensacion);
+            }
             _ultimoError = ex.Message;
             System.Diagnostics.Debug.WriteLine($"[SQLITE-GASTOS-VALIDACION] {_ultimoError}");
             return false;
         }
         catch (Exception ex)
         {
+            if (gasto.Comprobante is not null && rutaOriginalImagenEnMemoria is not null)
+            {
+                gasto.Comprobante.ImagenRuta = rutaOriginalImagenEnMemoria;
+            }
+            if (!string.IsNullOrWhiteSpace(rutaNuevaPersistidaParaCompensar) && !string.IsNullOrWhiteSpace(uidCompensacion))
+            {
+                await CompensarArchivoNuevoSiNoReferenciadoAsync(rutaNuevaPersistidaParaCompensar, uidCompensacion);
+            }
             _ultimoError = $"No se pudo guardar el gasto en SQLite: {ex.Message}";
             System.Diagnostics.Debug.WriteLine($"[SQLITE-GASTOS] {_ultimoError}");
             return false;
         }
+    }
+
+    private async Task CompensarArchivoNuevoSiNoReferenciadoAsync(string rutaArchivoNuevo, string uid)
+    {
+        try
+        {
+            var db = await _sqlite.ObtenerConexionAsync();
+            int referencias = await db.Table<Comprobante>()
+                .Where(c => c.ImagenRuta == rutaArchivoNuevo)
+                .CountAsync();
+
+            if (referencias > 0)
+                return;
+
+            bool limpio = _almacenamientoComprobantes.IntentarLimpiarArchivoNuevoNoReferenciado(rutaArchivoNuevo, uid);
+            if (!limpio)
+            {
+                System.Diagnostics.Debug.WriteLine(
+                    $"[H001-RECUPERACION] Archivo definitivo sin referencia pendiente de recuperación: {Path.GetFileName(rutaArchivoNuevo)}");
+            }
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine(
+                $"[H001-RECUPERACION] Error verificando referencias antes de compensar ({ex.GetType().Name}).");
+        }
+    }
+
+    private void ProgramarMigracionHistoricaEnSegundoPlano(string uid)
+    {
+        if (!AlmacenamientoComprobantesServicio.TryValidarUidSeguro(uid, out _))
+            return;
+
+        long? generacionEsperada = null;
+        if (_autenticacion is AutenticacionServicio authConcreto)
+        {
+            var (gen, uidActual) = authConcreto.ObtenerInstantaneaSesion();
+            if (!authConcreto.EsSesionVigente(gen, uidActual) ||
+                !string.Equals(uidActual, uid, StringComparison.Ordinal))
+            {
+                return;
+            }
+            generacionEsperada = gen;
+        }
+
+        CancellationToken token;
+        lock (_migracionSync)
+        {
+            long genClave = generacionEsperada ?? 0;
+            if (string.Equals(_ultimoUidMigracionProgramada, uid, StringComparison.Ordinal) &&
+                _ultimaGenMigracionProgramada == genClave &&
+                _ctsMigracionActiva is not null &&
+                !_ctsMigracionActiva.IsCancellationRequested)
+            {
+                return;
+            }
+
+            try { _ctsMigracionActiva?.Cancel(); } catch { }
+            _ctsMigracionActiva = new CancellationTokenSource();
+            _ultimoUidMigracionProgramada = uid;
+            _ultimaGenMigracionProgramada = genClave;
+            token = _ctsMigracionActiva.Token;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await MigrarComprobantesHistoricosInternoAsync(
+                    generacionEsperada,
+                    uid,
+                    omitirSiOcupado: true,
+                    token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                // Cancelación esperada ante cambio de sesión.
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Debug.WriteLine($"[H001-MIGRACION] Aviso en migración en segundo plano: {ex.GetType().Name}");
+            }
+        });
+    }
+
+    public Task<ResultadoMigracionComprobantes> MigrarComprobantesHistoricosAsync(
+        long? generacionEsperada = null,
+        string? uidEsperado = null,
+        CancellationToken cancellationToken = default)
+    {
+        return MigrarComprobantesHistoricosInternoAsync(
+            generacionEsperada,
+            uidEsperado,
+            omitirSiOcupado: false,
+            cancellationToken);
+    }
+
+    private async Task<ResultadoMigracionComprobantes> MigrarComprobantesHistoricosInternoAsync(
+        long? generacionEsperada,
+        string? uidEsperado,
+        bool omitirSiOcupado,
+        CancellationToken cancellationToken)
+    {
+        string? uid;
+        if (generacionEsperada.HasValue)
+        {
+            if (!EsSesionEsperadaVigente(generacionEsperada.Value, uidEsperado))
+            {
+                return new ResultadoMigracionComprobantes(0, 0, 0, 0, 0, 0, CanceladaPorSesion: true);
+            }
+            uid = uidEsperado;
+        }
+        else if (!string.IsNullOrWhiteSpace(uidEsperado))
+        {
+            var uidActual = await ObtenerUidUsuarioActualAsync();
+            if (!string.Equals(uidActual, uidEsperado, StringComparison.Ordinal))
+            {
+                return new ResultadoMigracionComprobantes(0, 0, 0, 0, 0, 0, CanceladaPorSesion: true);
+            }
+            uid = uidEsperado;
+        }
+        else
+        {
+            uid = await ObtenerUidUsuarioActualAsync();
+        }
+
+        if (string.IsNullOrWhiteSpace(uid) || !AlmacenamientoComprobantesServicio.TryValidarUidSeguro(uid, out var uidSeguro))
+        {
+            return new ResultadoMigracionComprobantes(0, 0, 0, 0, 0, 0, CanceladaPorSesion: true);
+        }
+
+        if (cancellationToken.IsCancellationRequested)
+        {
+            return new ResultadoMigracionComprobantes(0, 0, 0, 0, 0, 0, CanceladaPorSesion: true);
+        }
+
+        var semaforo = _locksMigracionPorUsuario.GetOrAdd(uidSeguro, _ => new SemaphoreSlim(1, 1));
+        bool adquirido;
+        try
+        {
+            adquirido = omitirSiOcupado
+                ? await semaforo.WaitAsync(0, cancellationToken).ConfigureAwait(false)
+                : await semaforo.WaitAsync(Timeout.Infinite, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException)
+        {
+            return new ResultadoMigracionComprobantes(0, 0, 0, 0, 0, 0, CanceladaPorSesion: true);
+        }
+
+        if (!adquirido)
+        {
+            return new ResultadoMigracionComprobantes(0, 0, 0, 0, 0, 0, CanceladaPorSesion: false);
+        }
+
+        int evaluados = 0;
+        int migrados = 0;
+        int yaPermanentes = 0;
+        int origenesFaltantes = 0;
+        int omitidos = 0;
+        int errores = 0;
+        bool cancelada = false;
+
+        try
+        {
+            var db = await _sqlite.ObtenerConexionAsync().ConfigureAwait(false);
+            var gastosUsuario = await db.Table<Gasto>()
+                .Where(g => g.UsuarioId == uidSeguro)
+                .ToListAsync()
+                .ConfigureAwait(false);
+
+            var comprobanteIds = gastosUsuario
+                .Where(g => !string.IsNullOrWhiteSpace(g.ComprobanteId))
+                .Select(g => g.ComprobanteId!)
+                .Distinct(StringComparer.Ordinal)
+                .ToList();
+
+            foreach (var compId in comprobanteIds)
+            {
+                if (cancellationToken.IsCancellationRequested || !EsSesionMigracionVigente(generacionEsperada, uidSeguro))
+                {
+                    cancelada = true;
+                    break;
+                }
+
+                evaluados++;
+
+                // Verificar propiedad exclusiva (sin compartir entre registros ni propiedad ambigua).
+                var gastosRef = await db.Table<Gasto>()
+                    .Where(g => g.ComprobanteId == compId)
+                    .ToListAsync()
+                    .ConfigureAwait(false);
+
+                if (gastosRef.Count != 1 ||
+                    !string.Equals(gastosRef[0].UsuarioId, uidSeguro, StringComparison.Ordinal))
+                {
+                    omitidos++;
+                    continue;
+                }
+
+                var comp = await db.Table<Comprobante>()
+                    .Where(c => c.Id == compId)
+                    .FirstOrDefaultAsync()
+                    .ConfigureAwait(false);
+
+                if (comp is null || string.IsNullOrWhiteSpace(comp.ImagenRuta))
+                    continue;
+
+                string rutaAnterior = comp.ImagenRuta;
+
+                // Ya está en almacenamiento permanente válido del mismo usuario -> omitir (idempotente).
+                if (_almacenamientoComprobantes.EsRutaPermanenteValidaParaUsuario(rutaAnterior, uidSeguro, out _))
+                {
+                    yaPermanentes++;
+                    continue;
+                }
+
+                if (_almacenamientoComprobantes.PerteneceADirectorioPermanenteDeOtroUsuario(rutaAnterior, uidSeguro))
+                {
+                    omitidos++;
+                    continue;
+                }
+
+                if (!_almacenamientoComprobantes.EsRutaTemporalAutorizada(rutaAnterior, out _, out bool archivoExiste))
+                {
+                    errores++;
+                    System.Diagnostics.Debug.WriteLine($"[H001-MIGRACION] Ruta no autorizada omitida para comprobante {compId}.");
+                    continue;
+                }
+
+                if (!archivoExiste)
+                {
+                    // Archivo histórico ausente: conservar gasto, comprobante, importes y ruta sin inventar imagen.
+                    origenesFaltantes++;
+                    System.Diagnostics.Debug.WriteLine($"[H001-MIGRACION] Archivo histórico ausente para comprobante {compId}; gasto preservado.");
+                    continue;
+                }
+
+                ResultadoPersistenciaComprobante resCopia;
+                try
+                {
+                    resCopia = await _almacenamientoComprobantes.PersistirComprobanteDesdeOrigenAsync(
+                        rutaAnterior,
+                        uidSeguro,
+                        cancellationToken).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    cancelada = true;
+                    break;
+                }
+
+                if (!resCopia.Exito || string.IsNullOrWhiteSpace(resCopia.RutaDefinitiva))
+                {
+                    if (resCopia.ArchivoOrigenNoEncontrado)
+                        origenesFaltantes++;
+                    else
+                        errores++;
+                    continue;
+                }
+
+                string rutaDefinitiva = resCopia.RutaDefinitiva;
+                bool archivoEsNuevo = !resCopia.YaEraPermanente;
+
+                if (cancellationToken.IsCancellationRequested || !EsSesionMigracionVigente(generacionEsperada, uidSeguro))
+                {
+                    if (archivoEsNuevo)
+                    {
+                        await CompensarArchivoNuevoSiNoReferenciadoAsync(rutaDefinitiva, uidSeguro).ConfigureAwait(false);
+                    }
+                    cancelada = true;
+                    break;
+                }
+
+                try
+                {
+                    await _sqlite.EjecutarEnTransaccionAsync(tran =>
+                    {
+                        if (cancellationToken.IsCancellationRequested || !EsSesionMigracionVigente(generacionEsperada, uidSeguro))
+                        {
+                            throw new OperationCanceledException();
+                        }
+
+                        var refsActuales = tran.Table<Gasto>()
+                            .Where(g => g.ComprobanteId == compId)
+                            .ToList();
+
+                        if (refsActuales.Count != 1 ||
+                            !string.Equals(refsActuales[0].UsuarioId, uidSeguro, StringComparison.Ordinal))
+                        {
+                            throw new ReglaNegocioGastoException("Propiedad compartida o ambigua detectada durante migración.");
+                        }
+
+                        var compEnBd = tran.Find<Comprobante>(compId);
+                        if (compEnBd is null)
+                        {
+                            throw new ReglaNegocioGastoException("El comprobante ya no existe en SQLite.");
+                        }
+
+                        // Confirmar que la ruta anterior no cambió concurrentemente.
+                        if (!string.Equals(compEnBd.ImagenRuta, rutaAnterior, StringComparison.Ordinal))
+                        {
+                            throw new ReglaNegocioGastoException("La ruta del comprobante cambió concurrentemente.");
+                        }
+
+                        if (!File.Exists(rutaDefinitiva))
+                        {
+                            throw new ReglaNegocioGastoException("El archivo definitivo del comprobante no está disponible.");
+                        }
+
+                        // Modificar EXCLUSIVAMENTE ImagenRuta conservando todos los demás campos financieros/OCR.
+                        compEnBd.ImagenRuta = rutaDefinitiva;
+                        tran.Update(compEnBd);
+
+                        var compVerificado = tran.Find<Comprobante>(compId);
+                        if (compVerificado is null ||
+                            !string.Equals(compVerificado.ImagenRuta, rutaDefinitiva, StringComparison.Ordinal))
+                        {
+                            throw new ReglaNegocioGastoException("No se pudo confirmar ImagenRuta tras actualizar SQLite.");
+                        }
+                    }).ConfigureAwait(false);
+
+                    migrados++;
+                }
+                catch (OperationCanceledException)
+                {
+                    if (archivoEsNuevo)
+                    {
+                        await CompensarArchivoNuevoSiNoReferenciadoAsync(rutaDefinitiva, uidSeguro).ConfigureAwait(false);
+                    }
+                    cancelada = true;
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    if (archivoEsNuevo)
+                    {
+                        await CompensarArchivoNuevoSiNoReferenciadoAsync(rutaDefinitiva, uidSeguro).ConfigureAwait(false);
+                    }
+                    errores++;
+                    System.Diagnostics.Debug.WriteLine($"[H001-MIGRACION] Error actualizando SQLite para {compId}: {ex.Message}");
+                }
+            }
+        }
+        finally
+        {
+            semaforo.Release();
+        }
+
+        return new ResultadoMigracionComprobantes(
+            evaluados,
+            migrados,
+            yaPermanentes,
+            origenesFaltantes,
+            omitidos,
+            errores,
+            cancelada);
+    }
+
+    private bool EsSesionMigracionVigente(long? generacionEsperada, string uidEsperado)
+    {
+        if (generacionEsperada.HasValue)
+        {
+            return EsSesionEsperadaVigente(generacionEsperada.Value, uidEsperado);
+        }
+
+        if (_autenticacion is AutenticacionServicio authConcreto)
+        {
+            return authConcreto.TieneSesionValida() &&
+                   string.Equals(authConcreto.ObtenerUidActual(), uidEsperado, StringComparison.Ordinal);
+        }
+
+        return string.Equals(_autenticacion.ObtenerUidActual(), uidEsperado, StringComparison.Ordinal);
     }
 
     private static bool TieneMaximoDosDecimales(decimal valor)

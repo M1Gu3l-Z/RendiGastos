@@ -645,6 +645,42 @@ public partial class Scanit : ContentPage
                 return;
             }
 
+            // Recuperación automática en un solo escaneo (máximo 1 intento adicional sobre la imagen original ya capturada)
+            // únicamente cuando falte subtotal/IGV/total o exista incoherencia financiera en el resultado inicial.
+            var originalRuta = _scanResult.OriginalFilePath;
+            if (RequiereRecuperacionUnicaOcr(receiptData) &&
+                !string.IsNullOrWhiteSpace(originalRuta) &&
+                !string.Equals(originalRuta, imagenRuta, StringComparison.OrdinalIgnoreCase) &&
+                File.Exists(originalRuta))
+            {
+                var ocrOriginal = await _ocrService.RecognizeFromFileAsync(
+                    originalRuta,
+                    preprocess: false,
+                    cancellationToken: cts.Token);
+
+                if (!EsSesionVigente(generacion, uid))
+                {
+                    LimpiarSiPerteneceASesionExpirada(generacion, uid);
+                    return;
+                }
+
+                if (ocrOriginal.IsSuccess)
+                {
+                    var receiptOriginal = await _receiptParser.ParseAsync(ocrOriginal, countryCode: "PE", cancellationToken: cts.Token);
+                    if (!EsSesionVigente(generacion, uid))
+                    {
+                        LimpiarSiPerteneceASesionExpirada(generacion, uid);
+                        return;
+                    }
+
+                    if (EsMejorResultadoMismoDocumento(receiptOriginal, receiptData))
+                    {
+                        ocrResult = ocrOriginal;
+                        receiptData = receiptOriginal;
+                    }
+                }
+            }
+
             receiptData.ImagePath = imagenRuta;
 
             // D2 / REG-OCR-05: No atribuir al OCR una moneda seleccionada como preferencia previa ni sobrescribir contradicciones.
@@ -701,6 +737,170 @@ public partial class Scanit : ContentPage
             FinalizarOperacionCts(cts);
             _procesando = false;
         }
+    }
+
+    private static bool RequiereRecuperacionUnicaOcr(ReceiptData receipt)
+    {
+        if (receipt is null)
+            return true;
+
+        bool esRxH = receipt.DocumentType == ReceiptDocumentType.ReciboPorHonorarios;
+
+        if (!receipt.Total.HasValue || receipt.Total.Value <= 0m)
+            return true;
+
+        if (!receipt.Subtotal.HasValue)
+            return true;
+
+        if (!esRxH && !receipt.TaxAmount.HasValue)
+            return true;
+
+        if (TieneIncoherenciaFinanciera(receipt))
+            return true;
+
+        if (receipt.Items.Count == 0)
+            return true;
+
+        return false;
+    }
+
+    private static bool TieneIncoherenciaFinanciera(ReceiptData receipt)
+    {
+        if (receipt.Subtotal.HasValue && receipt.Total.HasValue && receipt.Subtotal.Value > receipt.Total.Value)
+            return true;
+
+        if (receipt.TaxAmount is > 0m && receipt.Total.HasValue && receipt.TaxAmount.Value >= receipt.Total.Value)
+            return true;
+
+        if (receipt.Subtotal.HasValue && receipt.TaxAmount.HasValue && receipt.Total.HasValue &&
+            Math.Abs((receipt.Subtotal.Value + receipt.TaxAmount.Value) - receipt.Total.Value) > 0.01m)
+        {
+            return true;
+        }
+
+        foreach (var w in receipt.ValidationWarnings)
+        {
+            if (w.Contains("no coincide con el Total", StringComparison.OrdinalIgnoreCase) ||
+                w.Contains("supera el Total", StringComparison.OrdinalIgnoreCase) ||
+                w.Contains("igual o superior al Total", StringComparison.OrdinalIgnoreCase) ||
+                w.Contains("múltiples candidatos incompatibles", StringComparison.OrdinalIgnoreCase) ||
+                w.Contains("Bloque vertical de resumen tributario ambiguo", StringComparison.OrdinalIgnoreCase))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool TieneConflictoQrOcr(ReceiptData receipt)
+    {
+        foreach (var w in receipt.ValidationWarnings)
+        {
+            if (w.Contains("QR", StringComparison.OrdinalIgnoreCase) &&
+                (w.Contains("Conflicto", StringComparison.OrdinalIgnoreCase) ||
+                 w.Contains("difiere", StringComparison.OrdinalIgnoreCase) ||
+                 w.Contains("discrepancia", StringComparison.OrdinalIgnoreCase) ||
+                 w.Contains("no se combinaron", StringComparison.OrdinalIgnoreCase)))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool EsMejorResultadoMismoDocumento(ReceiptData candidato, ReceiptData actual)
+    {
+        // Nunca reemplazar un resultado que detectó conflicto QR/OCR por uno que oculte dicho conflicto.
+        if (TieneConflictoQrOcr(actual) && !TieneConflictoQrOcr(candidato))
+            return false;
+
+        // Nunca adoptar un candidato que introduzca conflicto QR/OCR o incoherencia financiera nueva.
+        bool actualIncoherente = TieneIncoherenciaFinanciera(actual);
+        bool candidatoIncoherente = TieneIncoherenciaFinanciera(candidato);
+
+        if (candidatoIncoherente && !actualIncoherente)
+            return false;
+
+        if (actualIncoherente && !candidatoIncoherente && candidato.Total is > 0m)
+            return true;
+
+        // No descartar una lista de productos válida únicamente porque otra variante difiere levemente en impuestos,
+        // salvo que el resultado actual tenga incoherencia financiera grave.
+        bool actualTieneItems = actual.Items.Any(it => !string.IsNullOrWhiteSpace(it.Description));
+        bool candidatoTieneItems = candidato.Items.Any(it => !string.IsNullOrWhiteSpace(it.Description));
+        if (actualTieneItems && !candidatoTieneItems && !actualIncoherente)
+            return false;
+
+        int scoreActual = CalcularPuntajeEvidenciaFinanciera(actual);
+        int scoreCandidato = CalcularPuntajeEvidenciaFinanciera(candidato);
+        return scoreCandidato > scoreActual;
+    }
+
+    private static int CalcularPuntajeEvidenciaFinanciera(ReceiptData r)
+    {
+        int score = 0;
+        bool esRxH = r.DocumentType == ReceiptDocumentType.ReciboPorHonorarios;
+
+        if (!string.IsNullOrWhiteSpace(r.EmitterTaxId))
+            score += 5;
+
+        if (!string.IsNullOrWhiteSpace(r.SeriesAndNumber))
+            score += 5;
+
+        if (r.Total is > 0m)
+        {
+            score += r.GetFieldConfidence(ReceiptFieldNames.Total) >= 0.75 ? 30 : 12;
+        }
+
+        if (r.Subtotal.HasValue)
+        {
+            score += r.GetFieldConfidence(ReceiptFieldNames.Subtotal) >= 0.75 ? 25 : 8;
+        }
+
+        if (!esRxH && r.TaxAmount.HasValue)
+        {
+            score += r.GetFieldConfidence(ReceiptFieldNames.TaxAmount) >= 0.75 ? 25 : 8;
+        }
+
+        if (!string.IsNullOrWhiteSpace(r.Currency) && r.GetFieldConfidence(ReceiptFieldNames.Currency) >= 0.75)
+        {
+            score += 10;
+        }
+
+        // Evaluar calidad e integridad de ítems (descripciones válidas e importes individuales coherentes con el Total)
+        int itemsValidos = r.Items.Count(it => !string.IsNullOrWhiteSpace(it.Description) && it.Description.Trim().Length >= 3);
+        if (itemsValidos > 0)
+        {
+            score += Math.Min(20, itemsValidos * 5);
+            int itemsConPrecio = r.Items.Count(it => it.TotalPrice > 0m);
+            score += Math.Min(16, itemsConPrecio * 4);
+
+            if (r.Total is > 0m)
+            {
+                decimal sumaItems = r.Items.Sum(it => it.TotalPrice);
+                if (sumaItems > 0m && sumaItems <= r.Total.Value + 0.05m)
+                {
+                    score += Math.Abs(sumaItems - r.Total.Value) <= 0.10m ? 15 : 5;
+                }
+            }
+        }
+
+        // Bonificación por coherencia matemática verificada sin contradicciones ni advertencias financieras graves
+        if (r.Subtotal.HasValue && r.TaxAmount.HasValue && r.Total is > 0m &&
+            Math.Abs((r.Subtotal.Value + r.TaxAmount.Value) - r.Total.Value) <= 0.01m &&
+            !TieneIncoherenciaFinanciera(r))
+        {
+            score += 30;
+        }
+
+        if (TieneIncoherenciaFinanciera(r))
+        {
+            score -= 50;
+        }
+
+        return score;
     }
 
     private void MostrarResultadoComprobante(ReceiptData receipt, OcrResult ocrResult)

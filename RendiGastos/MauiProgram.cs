@@ -33,6 +33,7 @@ namespace RendiGastos
                 new AutenticacionServicio(
                     serviceProvider.GetRequiredService<SqliteServicio>(),
                     autenticacionOffline: serviceProvider.GetRequiredService<IAutenticacionOfflineServicio>()));
+            builder.Services.AddSingleton<AlmacenamientoComprobantesServicio>();
             builder.Services.AddSingleton<IGastoServicio, GastoServicio>();
             builder.Services.AddSingleton<IRendicionServicio, RendicionServicio>();
 

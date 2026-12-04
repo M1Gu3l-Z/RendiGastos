@@ -133,7 +133,7 @@ public partial class OcrService : IOcrService
             return lines;
         }
 
-        var sortedByY = lines.OrderBy(l => l.BoundingBox.Y).ThenBy(l => l.BoundingBox.X).ToList();
+        var sortedByY = lines.OrderBy(l => l.BoundingBox.Y + (l.BoundingBox.Height * 0.5f)).ThenBy(l => l.BoundingBox.X).ToList();
         var result = new List<OcrLine>();
 
         var i = 0;
@@ -141,13 +141,25 @@ public partial class OcrService : IOcrService
         {
             var current = sortedByY[i];
             var rowGroup = new List<OcrLine> { current };
-            var verticalTolerance = Math.Max(6f, current.BoundingBox.Height * 0.55f);
+            var currentCenterY = current.BoundingBox.Y + (current.BoundingBox.Height * 0.5f);
 
             var j = i + 1;
-            while (j < sortedByY.Count && Math.Abs(sortedByY[j].BoundingBox.Y - current.BoundingBox.Y) <= verticalTolerance)
+            while (j < sortedByY.Count)
             {
-                rowGroup.Add(sortedByY[j]);
-                j++;
+                var candidate = sortedByY[j];
+                var candidateCenterY = candidate.BoundingBox.Y + (candidate.BoundingBox.Height * 0.5f);
+                var refHeight = Math.Max(current.BoundingBox.Height, candidate.BoundingBox.Height);
+                var verticalTolerance = Math.Max(6f, refHeight * 0.55f);
+
+                if (Math.Abs(candidateCenterY - currentCenterY) <= verticalTolerance)
+                {
+                    rowGroup.Add(candidate);
+                    j++;
+                }
+                else
+                {
+                    break;
+                }
             }
 
             if (rowGroup.Count == 1)
@@ -231,12 +243,18 @@ public partial class OcrService : IOcrService
 
     private static bool LooksLikeTableRowContinuation(string leftText, string rightTrimmed)
     {
-        // Si el segmento derecho empieza con moneda o número decimal (con punto/coma o espacio "9 00"), es la columna de precio/importe de un ítem o total
-        if (rightTrimmed.StartsWith("S/", StringComparison.OrdinalIgnoreCase) ||
-            rightTrimmed.StartsWith("SI.", StringComparison.OrdinalIgnoreCase) ||
-            rightTrimmed.StartsWith("US$", StringComparison.OrdinalIgnoreCase) ||
-            rightTrimmed.StartsWith('$') ||
-            (char.IsDigit(rightTrimmed[0]) && (rightTrimmed.Contains('.') || rightTrimmed.Contains(',') || rightTrimmed.Contains(' '))))
+        // Si la izquierda es una etiqueta de resumen tributario/financiero y la derecha contiene moneda o importe,
+        // unir exclusivamente en esa fila de resumen (sin mezclar ítems de productos).
+        if (LooksLikeSummaryLabelText(leftText))
+        {
+            return StartsWithCurrencyOrNoisyCurrency(rightTrimmed) || char.IsDigit(rightTrimmed[0]);
+        }
+
+        // En filas de la tabla de productos: unir únicamente si la columna derecha inicia con moneda explícita
+        // o tiene formato decimal / centavos separados por espacio (ej. "4.50", "5 70", "19 90", "6.00.").
+        // Nunca interpretar automáticamente enteros puros sin separador decimal (ej. "1990", "600") ni concentraciones/códigos.
+        if (StartsWithCurrencyOrNoisyCurrency(rightTrimmed) ||
+            LooksLikeExplicitDecimalOrSpacedCents(rightTrimmed))
         {
             // Evitar fusionar una serie "001- N° 0000418" del recuadro derecho con una línea de dirección/teléfono de la izquierda
             if (rightTrimmed.StartsWith("00", StringComparison.Ordinal) &&
@@ -264,11 +282,94 @@ public partial class OcrService : IOcrService
             return true;
         }
 
-        return leftText.Contains("TOTAL", StringComparison.OrdinalIgnoreCase) ||
-               leftText.Contains("GRAVAD", StringComparison.OrdinalIgnoreCase) ||
-               leftText.Contains("I.G.V", StringComparison.OrdinalIgnoreCase) ||
-               leftText.Contains("IGV", StringComparison.OrdinalIgnoreCase);
+        return false;
     }
+
+    private static bool LooksLikeExplicitDecimalOrSpacedCents(string text)
+    {
+        var cleaned = text.Trim().TrimEnd('.', ',', ';', '}', ']', ')');
+        if (cleaned.Length < 3 || !char.IsAsciiDigit(cleaned[0]))
+        {
+            return false;
+        }
+
+        // Formato decimal explícito: dígitos + '.'/',' + 2 dígitos finales (ej. "4.50", "15.00", "0.25")
+        for (int i = 1; i < cleaned.Length - 2; i++)
+        {
+            if ((cleaned[i] == '.' || cleaned[i] == ',') &&
+                char.IsAsciiDigit(cleaned[i - 1]) &&
+                char.IsAsciiDigit(cleaned[i + 1]) &&
+                char.IsAsciiDigit(cleaned[i + 2]) &&
+                (i + 3 == cleaned.Length || !char.IsAsciiDigit(cleaned[i + 3])))
+            {
+                return true;
+            }
+        }
+
+        // Centavos separados por espacio: 1-4 dígitos + espacio + 2 dígitos exactos (ej. "5 70", "19 90")
+        var parts = cleaned.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length == 2 &&
+            parts[0].Length is >= 1 and <= 4 && parts[0].All(char.IsAsciiDigit) &&
+            parts[1].Length == 2 && parts[1].All(char.IsAsciiDigit))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool StartsWithCurrencyOrNoisyCurrency(string text)
+    {
+        if (string.IsNullOrEmpty(text))
+        {
+            return false;
+        }
+
+        if (text.StartsWith("S/", StringComparison.OrdinalIgnoreCase) ||
+            text.StartsWith("SI.", StringComparison.OrdinalIgnoreCase) ||
+            text.StartsWith("S1.", StringComparison.OrdinalIgnoreCase) ||
+            text.StartsWith("5/.", StringComparison.OrdinalIgnoreCase) ||
+            text.StartsWith("US$", StringComparison.OrdinalIgnoreCase) ||
+            text.StartsWith('$') ||
+            text.StartsWith("PEN ", StringComparison.OrdinalIgnoreCase) ||
+            text.StartsWith("USD ", StringComparison.OrdinalIgnoreCase))
+        {
+            return true;
+        }
+
+        // Variantes OCR frecuentes de "S/" en tickets térmicos: "S;", "s;", "S:", "s,", "S'"
+        if (text.Length >= 2 &&
+            (text[0] == 'S' || text[0] == 's') &&
+            (text[1] == ';' || text[1] == ':' || text[1] == ',' || text[1] == '\'') &&
+            (text.Length == 2 || char.IsWhiteSpace(text[2]) || char.IsDigit(text[2])))
+        {
+            return true;
+        }
+
+        return false;
+    }
+
+    private static bool LooksLikeSummaryLabelText(string leftText) =>
+        leftText.Contains("TOTAL", StringComparison.OrdinalIgnoreCase) ||
+        leftText.Contains("T0TAL", StringComparison.OrdinalIgnoreCase) ||
+        leftText.Contains("SUBTOTAL", StringComparison.OrdinalIgnoreCase) ||
+        leftText.Contains("SUB TOTAL", StringComparison.OrdinalIgnoreCase) ||
+        leftText.Contains("SUB-TOTAL", StringComparison.OrdinalIgnoreCase) ||
+        leftText.Contains("VALOR", StringComparison.OrdinalIgnoreCase) ||
+        leftText.Contains("BASE IMP", StringComparison.OrdinalIgnoreCase) ||
+        leftText.Contains("OP.", StringComparison.OrdinalIgnoreCase) ||
+        leftText.Contains("OP ", StringComparison.OrdinalIgnoreCase) ||
+        leftText.Contains("OP-", StringComparison.OrdinalIgnoreCase) ||
+        leftText.Contains("GRAVAD", StringComparison.OrdinalIgnoreCase) ||
+        leftText.Contains("GLAVAD", StringComparison.OrdinalIgnoreCase) ||
+        leftText.Contains("EXONERAD", StringComparison.OrdinalIgnoreCase) ||
+        leftText.Contains("INAFECT", StringComparison.OrdinalIgnoreCase) ||
+        leftText.Contains("I.G.V", StringComparison.OrdinalIgnoreCase) ||
+        leftText.Contains("IGV", StringComparison.OrdinalIgnoreCase) ||
+        leftText.Contains("IMPUESTO", StringComparison.OrdinalIgnoreCase) ||
+        leftText.Contains("ICBPER", StringComparison.OrdinalIgnoreCase) ||
+        leftText.Contains("REDONDEO", StringComparison.OrdinalIgnoreCase) ||
+        leftText.Contains("DESCUENTO", StringComparison.OrdinalIgnoreCase);
 
     private static OcrLine BuildMergedLine(List<OcrLine> segment)
     {

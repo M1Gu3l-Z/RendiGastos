@@ -58,44 +58,74 @@ public partial class OcrService
             var rawLines = ExtractOcrLinesFromWinResult(winResult);
             var orderedLines = MergeAndOrderOcrLines(rawLines).ToList();
 
-            // Si la imagen tiene baja resolución (< 1100 px en su lado mayor), ejecutamos una pasada rápida a escala 1.5x
-            // para recuperar títulos sobre fondos grises o textos pequeños que a 1.0x hayan sufrido aliasing.
-            var maxDimension = Math.Max(decoder.OrientedPixelWidth, decoder.OrientedPixelHeight);
-            if (maxDimension is > 0 and < 1100)
+            // Si la imagen tiene baja resolución (< 1100 px en su lado mayor) o es un ticket térmico angosto (< 800 px en su lado menor),
+            // ejecutamos una pasada controlada a escala hasta 1.5x respetando OcrEngine.MaxImageDimension para recuperar
+            // textos pequeños o importes de columna derecha que a 1.0x hayan sufrido aliasing o pérdida.
+            var origWidth = decoder.OrientedPixelWidth;
+            var origHeight = decoder.OrientedPixelHeight;
+            var maxDimension = Math.Max(origWidth, origHeight);
+            var minDimension = Math.Min(origWidth, origHeight);
+            var engineMaxDim = OcrEngine.MaxImageDimension > 0 ? OcrEngine.MaxImageDimension : 2600u;
+
+            if ((maxDimension is > 0 and < 1100) || (minDimension is > 0 and < 800))
             {
-                try
+                var scale = Math.Min(1.5, (double)engineMaxDim / maxDimension);
+                if (scale >= 1.15)
                 {
-                    var upscaleTransform = new BitmapTransform
+                    try
                     {
-                        ScaledWidth = (uint)Math.Round(decoder.OrientedPixelWidth * 1.5),
-                        ScaledHeight = (uint)Math.Round(decoder.OrientedPixelHeight * 1.5),
-                        InterpolationMode = BitmapInterpolationMode.Fant
-                    };
+                        var scaledWidth = Math.Min(engineMaxDim, Math.Max(1u, (uint)Math.Round(origWidth * scale)));
+                        var scaledHeight = Math.Min(engineMaxDim, Math.Max(1u, (uint)Math.Round(origHeight * scale)));
+                        var effectiveScaleX = (float)scaledWidth / origWidth;
+                        var effectiveScaleY = (float)scaledHeight / origHeight;
 
-                    using var upscaledBitmap = await decoder.GetSoftwareBitmapAsync(
-                        BitmapPixelFormat.Bgra8,
-                        BitmapAlphaMode.Premultiplied,
-                        upscaleTransform,
-                        ExifOrientationMode.RespectExifOrientation,
-                        ColorManagementMode.DoNotColorManage).AsTask(cancellationToken).ConfigureAwait(false);
-
-                    var upscaledWinResult = await ocrEngine.RecognizeAsync(upscaledBitmap).AsTask(cancellationToken).ConfigureAwait(false);
-                    if (upscaledWinResult?.Lines is not null)
-                    {
-                        var upscaledMerged = MergeAndOrderOcrLines(ExtractOcrLinesFromWinResult(upscaledWinResult));
-                        var existingTexts = new HashSet<string>(orderedLines.Select(l => l.Text.Trim()), StringComparer.OrdinalIgnoreCase);
-                        foreach (var extraLine in upscaledMerged)
+                        var upscaleTransform = new BitmapTransform
                         {
-                            if (!string.IsNullOrWhiteSpace(extraLine.Text) && existingTexts.Add(extraLine.Text.Trim()))
+                            ScaledWidth = scaledWidth,
+                            ScaledHeight = scaledHeight,
+                            InterpolationMode = BitmapInterpolationMode.Cubic
+                        };
+
+                        using var upscaledBitmap = await decoder.GetSoftwareBitmapAsync(
+                            BitmapPixelFormat.Bgra8,
+                            BitmapAlphaMode.Premultiplied,
+                            upscaleTransform,
+                            ExifOrientationMode.RespectExifOrientation,
+                            ColorManagementMode.DoNotColorManage).AsTask(cancellationToken).ConfigureAwait(false);
+
+                        var upscaledWinResult = await ocrEngine.RecognizeAsync(upscaledBitmap).AsTask(cancellationToken).ConfigureAwait(false);
+                        if (upscaledWinResult?.Lines is not null)
+                        {
+                            var upscaledMerged = MergeAndOrderOcrLines(ExtractOcrLinesFromWinResult(upscaledWinResult))
+                                .Select(line => RescaleOcrLine(line, effectiveScaleX, effectiveScaleY))
+                                .ToList();
+
+                            orderedLines = MergeUpscaledRecoveryLines(orderedLines, upscaledMerged, allowFullLineAdditions: true);
+                        }
+
+                        // En tickets térmicos angostos (< 800 px), ejecutar una pasada complementaria de contraste de tinta
+                        // sobre el mismo bitmap 1.5x para recuperar precios decimales tenues de columna derecha sin alterar descripciones.
+                        if (minDimension is > 0 and < 800)
+                        {
+                            using var enhancedBitmap = BuildInkEnhancedBitmap(upscaledBitmap);
+                            if (enhancedBitmap is not null)
                             {
-                                orderedLines.Add(extraLine);
+                                var enhancedWinResult = await ocrEngine.RecognizeAsync(enhancedBitmap).AsTask(cancellationToken).ConfigureAwait(false);
+                                if (enhancedWinResult?.Lines is not null)
+                                {
+                                    var enhancedLines = ExtractOcrLinesFromWinResult(enhancedWinResult)
+                                        .Select(line => RescaleOcrLine(line, effectiveScaleX, effectiveScaleY))
+                                        .ToList();
+
+                                    orderedLines = MergeUpscaledRecoveryLines(orderedLines, enhancedLines, allowFullLineAdditions: false);
+                                }
                             }
                         }
                     }
-                }
-                catch
-                {
-                    // Continuar con las líneas de la primera pasada si el reescalado opcional falla
+                    catch
+                    {
+                        // Continuar con las líneas de la primera pasada si el reescalado opcional falla
+                    }
                 }
             }
 
@@ -235,6 +265,304 @@ public partial class OcrService
         }
 
         return rawLines;
+    }
+
+    private static OcrLine RescaleOcrLine(OcrLine line, float scaleX, float scaleY)
+    {
+        var invX = scaleX > 0f ? 1f / scaleX : 1f;
+        var invY = scaleY > 0f ? 1f / scaleY : 1f;
+
+        var rescaledWords = line.Words.Select(w => new OcrWord
+        {
+            Text = w.Text,
+            Confidence = w.Confidence,
+            BoundingBox = new OcrBoundingBox(
+                w.BoundingBox.X * invX,
+                w.BoundingBox.Y * invY,
+                w.BoundingBox.Width * invX,
+                w.BoundingBox.Height * invY)
+        }).ToList();
+
+        return new OcrLine
+        {
+            Text = line.Text,
+            Confidence = line.Confidence,
+            BoundingBox = new OcrBoundingBox(
+                line.BoundingBox.X * invX,
+                line.BoundingBox.Y * invY,
+                line.BoundingBox.Width * invX,
+                line.BoundingBox.Height * invY),
+            Words = rescaledWords
+        };
+    }
+
+    private static SoftwareBitmap? BuildInkEnhancedBitmap(SoftwareBitmap source)
+    {
+        try
+        {
+            int w = source.PixelWidth;
+            int h = source.PixelHeight;
+            if (w < 16 || h < 16)
+            {
+                return null;
+            }
+
+            var pixels = new byte[w * h * 4];
+            source.CopyToBuffer(pixels.AsBuffer());
+
+            var gray = new float[w * h];
+            for (int i = 0, p = 0; i < gray.Length; i++, p += 4)
+            {
+                float luma = (0.299f * pixels[p + 2] + 0.587f * pixels[p + 1] + 0.114f * pixels[p]) / 255f;
+                gray[i] = MathF.Pow(luma, 2.2f) * 255f;
+            }
+
+            var sharp = new float[w * h];
+            Array.Copy(gray, sharp, gray.Length);
+            for (int y = 1; y < h - 1; y++)
+            {
+                int row = y * w;
+                for (int x = 1; x < w - 1; x++)
+                {
+                    float center = gray[row + x];
+                    float avg = (gray[row + x - 1] + gray[row + x + 1] + gray[row - w + x] + gray[row + w + x]) * 0.25f;
+                    sharp[row + x] = Math.Clamp(center + 0.8f * (center - avg), 0f, 255f);
+                }
+            }
+
+            for (int i = 0, p = 0; i < sharp.Length; i++, p += 4)
+            {
+                byte v = (byte)Math.Clamp(sharp[i], 0f, 255f);
+                pixels[p] = pixels[p + 1] = pixels[p + 2] = v;
+                pixels[p + 3] = 255;
+            }
+
+            return SoftwareBitmap.CreateCopyFromBuffer(
+                pixels.AsBuffer(),
+                BitmapPixelFormat.Bgra8,
+                w,
+                h,
+                BitmapAlphaMode.Premultiplied);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static List<OcrLine> MergeUpscaledRecoveryLines(
+        List<OcrLine> baseLines,
+        List<OcrLine> upscaledLines,
+        bool allowFullLineAdditions)
+    {
+        if (upscaledLines.Count == 0)
+        {
+            return baseLines;
+        }
+
+        if (baseLines.Count == 0)
+        {
+            return allowFullLineAdditions ? upscaledLines : baseLines;
+        }
+
+        var merged = new List<OcrLine>(baseLines);
+
+        foreach (var upLine in upscaledLines)
+        {
+            var upText = upLine.Text?.Trim();
+            if (string.IsNullOrWhiteSpace(upText))
+            {
+                continue;
+            }
+
+            var upCenterY = upLine.BoundingBox.Y + (upLine.BoundingBox.Height * 0.5f);
+            bool upIsNumericRightToken =
+                upText.Count(char.IsLetter) <= 2 &&
+                (allowFullLineAdditions ? HasExplicitDecimalOrSpacedCentsToken(upText) : HasExplicitDecimalToken(upText));
+
+            int bestIndex = -1;
+            float bestDeltaY = float.MaxValue;
+
+            // Si upLine es un importe numérico puro de la columna derecha (ej. "5 70", "19 90", "4.50", "6.00"),
+            // priorizar emparejarlo con la línea de descripción/etiqueta a su izquierda en la misma fila Y,
+            // evitando que un fragmento ruidoso suelto en la derecha ("s 70", "1990", "600") intercepte la coincidencia.
+            if (upIsNumericRightToken)
+            {
+                for (var idx = 0; idx < merged.Count; idx++)
+                {
+                    var baseLine = merged[idx];
+                    if (baseLine.Text.Count(char.IsLetter) < 2 || upLine.BoundingBox.X <= baseLine.BoundingBox.Right + 10f)
+                    {
+                        continue;
+                    }
+
+                    var baseCenterY = baseLine.BoundingBox.Y + (baseLine.BoundingBox.Height * 0.5f);
+                    var tol = Math.Max(10f, Math.Max(baseLine.BoundingBox.Height, upLine.BoundingBox.Height) * 0.80f);
+                    var delta = Math.Abs(baseCenterY - upCenterY);
+                    if (delta <= tol && delta < bestDeltaY)
+                    {
+                        bestDeltaY = delta;
+                        bestIndex = idx;
+                    }
+                }
+            }
+
+            if (bestIndex < 0 && !upIsNumericRightToken)
+            {
+                // Si upLine es una línea completa (descripción/etiqueta + posible importe), priorizar coincidencia
+                // en la misma columna izquierda X para que un fragmento suelto en la columna derecha ("s 70", "1990")
+                // jamás intercepte la fila de la descripción.
+                for (var idx = 0; idx < merged.Count; idx++)
+                {
+                    var baseLine = merged[idx];
+                    if (Math.Abs(upLine.BoundingBox.X - baseLine.BoundingBox.X) > 45f)
+                    {
+                        continue;
+                    }
+
+                    var baseCenterY = baseLine.BoundingBox.Y + (baseLine.BoundingBox.Height * 0.5f);
+                    var tol = Math.Max(8f, Math.Max(baseLine.BoundingBox.Height, upLine.BoundingBox.Height) * 0.65f);
+                    var delta = Math.Abs(baseCenterY - upCenterY);
+                    if (delta <= tol && delta < bestDeltaY)
+                    {
+                        bestDeltaY = delta;
+                        bestIndex = idx;
+                    }
+                }
+            }
+
+            if (bestIndex < 0)
+            {
+                for (var idx = 0; idx < merged.Count; idx++)
+                {
+                    var baseLine = merged[idx];
+                    var baseCenterY = baseLine.BoundingBox.Y + (baseLine.BoundingBox.Height * 0.5f);
+                    var tol = Math.Max(8f, Math.Max(baseLine.BoundingBox.Height, upLine.BoundingBox.Height) * 0.65f);
+                    var delta = Math.Abs(baseCenterY - upCenterY);
+                    if (delta <= tol && delta < bestDeltaY)
+                    {
+                        bestDeltaY = delta;
+                        bestIndex = idx;
+                    }
+                }
+            }
+
+            if (bestIndex >= 0)
+            {
+                var existing = merged[bestIndex];
+                bool sameLeftColumn = Math.Abs(upLine.BoundingBox.X - existing.BoundingBox.X) <= 45f;
+                bool isDisjointRightColumn = upLine.BoundingBox.X > existing.BoundingBox.Right + 10f;
+
+                if (sameLeftColumn)
+                {
+                    // Solo reemplazar en sitio si comparten la misma columna izquierda X,
+                    // la línea base aún no tenía importe decimal/centavos espaciados (aunque tenga dosis como "5MG"/"125MG")
+                    // y la línea 1.5x recupera un importe explícito al final en la columna derecha.
+                    if (allowFullLineAdditions &&
+                        !HasExplicitDecimalOrSpacedCentsToken(existing.Text) &&
+                        HasExplicitDecimalOrSpacedCentsToken(upText) &&
+                        upLine.BoundingBox.Right > existing.BoundingBox.Right + 20f)
+                    {
+                        merged[bestIndex] = upLine;
+                    }
+                }
+                else if (isDisjointRightColumn)
+                {
+                    // Jamás sobrescribir una descripción de la columna izquierda con un fragmento de la columna derecha.
+                    // Fusionar en la misma fila Y únicamente si el fragmento derecho es un importe explícito con decimales
+                    // (o centavos separados por espacio en la pasada 1.5x) y la fila base aún no tiene importe en esa columna.
+                    bool hasPriceToken = allowFullLineAdditions
+                        ? HasExplicitDecimalOrSpacedCentsToken(upText)
+                        : HasExplicitDecimalToken(upText);
+
+                    if (hasPriceToken && !HasExplicitDecimalOrSpacedCentsToken(existing.Text))
+                    {
+                        var cleanPriceText = TrimTrailingPriceNoise(upText);
+                        var combinedMinX = Math.Min(existing.BoundingBox.X, upLine.BoundingBox.X);
+                        var combinedMinY = Math.Min(existing.BoundingBox.Y, upLine.BoundingBox.Y);
+                        var combinedMaxR = Math.Max(existing.BoundingBox.Right, upLine.BoundingBox.Right);
+                        var combinedMaxB = Math.Max(existing.BoundingBox.Bottom, upLine.BoundingBox.Bottom);
+
+                        var combinedWords = new List<OcrWord>(existing.Words.Count + upLine.Words.Count);
+                        combinedWords.AddRange(existing.Words);
+                        combinedWords.AddRange(upLine.Words);
+
+                        merged[bestIndex] = new OcrLine
+                        {
+                            Text = $"{existing.Text.TrimEnd()}   {cleanPriceText}",
+                            Confidence = (existing.Confidence + upLine.Confidence) / 2.0,
+                            BoundingBox = new OcrBoundingBox(
+                                combinedMinX,
+                                combinedMinY,
+                                combinedMaxR - combinedMinX,
+                                combinedMaxB - combinedMinY),
+                            Words = combinedWords
+                        };
+                    }
+                }
+            }
+            else if (allowFullLineAdditions)
+            {
+                // Fila que 1.0x no detectó en absoluto (ej. encabezado sobre fondo gris o línea completa omitida)
+                bool duplicateText = merged.Any(m => string.Equals(m.Text.Trim(), upText, StringComparison.OrdinalIgnoreCase));
+                if (!duplicateText)
+                {
+                    merged.Add(upLine);
+                }
+            }
+        }
+
+        return merged
+            .OrderBy(l => l.BoundingBox.Y + (l.BoundingBox.Height * 0.5f))
+            .ThenBy(l => l.BoundingBox.X)
+            .ToList();
+    }
+
+    private static string TrimTrailingPriceNoise(string text)
+    {
+        return text.Trim().TrimEnd('.', ',', ';', '}', ']', ')');
+    }
+
+    private static bool HasExplicitDecimalToken(string text)
+    {
+        var cleaned = TrimTrailingPriceNoise(text);
+        for (int i = 1; i < cleaned.Length - 2; i++)
+        {
+            if ((cleaned[i] == '.' || cleaned[i] == ',') &&
+                char.IsAsciiDigit(cleaned[i - 1]) &&
+                char.IsAsciiDigit(cleaned[i + 1]) &&
+                char.IsAsciiDigit(cleaned[i + 2]) &&
+                (i + 3 == cleaned.Length || !char.IsAsciiDigit(cleaned[i + 3])))
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static bool HasExplicitDecimalOrSpacedCentsToken(string text)
+    {
+        if (HasExplicitDecimalToken(text))
+        {
+            return true;
+        }
+
+        // Centavos separados por espacio típico en tickets térmicos (ej. "5 70", "19 90", "24 24", "30 35")
+        var trimmed = TrimTrailingPriceNoise(text);
+        var parts = trimmed.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+        if (parts.Length >= 2)
+        {
+            var last = parts[^1];
+            var prev = parts[^2];
+            if (last.Length == 2 && last.All(char.IsAsciiDigit) &&
+                prev.Length is >= 1 and <= 4 && prev.All(char.IsAsciiDigit))
+            {
+                return true;
+            }
+        }
+
+        return false;
     }
 }
 #endif
