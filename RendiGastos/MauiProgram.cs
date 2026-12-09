@@ -36,6 +36,7 @@ namespace RendiGastos
             builder.Services.AddSingleton<AlmacenamientoComprobantesServicio>();
             builder.Services.AddSingleton<IGastoServicio, GastoServicio>();
             builder.Services.AddSingleton<IRendicionServicio, RendicionServicio>();
+            builder.Services.AddSingleton<IRendicionPdfServicio, RendicionPdfServicio>();
 
             builder.UseOcrScanner(options =>
             {

@@ -326,6 +326,241 @@
                             </VerticalStackLayout>
                         </Border>
 
+                        <!-- Tarjeta 5: Informe PDF preliminar (desplegable, posterior a Gastos asociados, 100 % offline) -->
+                        <Border x:Name="CardDocumentoPdf"
+                                BackgroundColor="#FFFFFF"
+                                Stroke="#D7E7EE"
+                                StrokeThickness="1"
+                                StrokeShape="RoundRectangle 18"
+                                Padding="16">
+                            <VerticalStackLayout Spacing="10">
+
+                                <!-- Encabezado desplegable -->
+                                <Grid ColumnDefinitions="*, Auto" ColumnSpacing="10">
+                                    <Grid.GestureRecognizers>
+                                        <TapGestureRecognizer Tapped="OnAlternarSeccionPdfClicked" />
+                                    </Grid.GestureRecognizers>
+
+                                    <VerticalStackLayout Grid.Column="0" Spacing="2">
+                                        <Label Text="Informe PDF preliminar"
+                                               FontSize="14.5"
+                                               FontAttributes="Bold"
+                                               TextColor="#124B63" />
+                                        <Label x:Name="LblSubtituloSeccionPdf"
+                                               Text="Informe administrativo de INTAI S.A.C. Disponible sin conexión."
+                                               FontSize="11.5"
+                                               TextColor="#5C768D"
+                                               LineBreakMode="WordWrap" />
+                                    </VerticalStackLayout>
+
+                                    <Button x:Name="BtnAlternarSeccionPdf"
+                                            Grid.Column="1"
+                                            Text="Expandir ▾"
+                                            Clicked="OnAlternarSeccionPdfClicked"
+                                            BackgroundColor="#EAF5FB"
+                                            TextColor="#124B63"
+                                            BorderColor="#1686A3"
+                                            BorderWidth="1"
+                                            FontSize="11.5"
+                                            FontAttributes="Bold"
+                                            HeightRequest="32"
+                                            CornerRadius="10"
+                                            Padding="10,0"
+                                            VerticalOptions="Center" />
+                                </Grid>
+
+                                <!-- Cuerpo desplegable (contraído por defecto, conserva PDF generado al contraer) -->
+                                <VerticalStackLayout x:Name="PanelContenidoPdf"
+                                                     IsVisible="False"
+                                                     Spacing="10">
+                                    <BoxView HeightRequest="1" BackgroundColor="#E5EFF5" />
+
+                                    <!-- Opción: Incluir detalle de productos -->
+                                    <Border BackgroundColor="#F8FBFD"
+                                            Stroke="#D7E7EE"
+                                            StrokeThickness="1"
+                                            StrokeShape="RoundRectangle 12"
+                                            Padding="12,10">
+                                        <Grid ColumnDefinitions="*, Auto" ColumnSpacing="10">
+                                            <VerticalStackLayout Grid.Column="0" Spacing="2" VerticalOptions="Center">
+                                                <Label Text="Incluir detalle de productos"
+                                                       FontSize="13"
+                                                       FontAttributes="Bold"
+                                                       TextColor="#124B63"
+                                                       LineBreakMode="WordWrap" />
+                                                <Label Text="Opcional: muestra los productos registrados en cada comprobante."
+                                                       FontSize="11"
+                                                       TextColor="#5C768D"
+                                                       LineBreakMode="WordWrap" />
+                                            </VerticalStackLayout>
+
+                                            <Switch x:Name="SwitchIncluirProductos"
+                                                    Grid.Column="1"
+                                                    IsToggled="False"
+                                                    Toggled="OnIncluirProductosToggled"
+                                                    OnColor="#1686A3"
+                                                    ThumbColor="#124B63"
+                                                    VerticalOptions="Center" />
+                                        </Grid>
+                                    </Border>
+
+                                    <!-- Aviso cuando cambia la configuración tras haber generado un PDF -->
+                                    <Border x:Name="BannerCambioConfigPdf"
+                                            IsVisible="False"
+                                            BackgroundColor="#FEF3C7"
+                                            Stroke="#F59E0B"
+                                            StrokeThickness="1"
+                                            StrokeShape="RoundRectangle 10"
+                                            Padding="10,8">
+                                        <Label Text="La opción de detalle de productos cambió. Genera nuevamente el PDF para obtener el documento con la nueva configuración."
+                                               FontSize="11.5"
+                                               TextColor="#92400E"
+                                               LineBreakMode="WordWrap" />
+                                    </Border>
+
+                                    <Button x:Name="BtnGenerarPdf"
+                                            Text="Generar PDF"
+                                            Clicked="OnGenerarPdfClicked"
+                                            BackgroundColor="#124B63"
+                                            TextColor="#FFFFFF"
+                                            BorderColor="Transparent"
+                                            BorderWidth="0"
+                                            FontAttributes="Bold"
+                                            FontSize="13.5"
+                                            HeightRequest="44"
+                                            CornerRadius="12" />
+
+                                    <Border x:Name="PanelProcesandoPdf"
+                                            IsVisible="False"
+                                            BackgroundColor="#F4F8FB"
+                                            Stroke="#D7E7EE"
+                                            StrokeThickness="1"
+                                            StrokeShape="RoundRectangle 12"
+                                            Padding="12,10">
+                                        <Grid ColumnDefinitions="Auto, *, Auto" ColumnSpacing="10">
+                                            <ActivityIndicator Grid.Column="0"
+                                                               IsRunning="True"
+                                                               Color="#1686A3"
+                                                               WidthRequest="22"
+                                                               HeightRequest="22"
+                                                               VerticalOptions="Center" />
+                                            <Label Grid.Column="1"
+                                                   Text="Generando informe PDF..."
+                                                   FontSize="12.5"
+                                                   FontAttributes="Bold"
+                                                   TextColor="#124B63"
+                                                   VerticalOptions="Center"
+                                                   LineBreakMode="WordWrap" />
+                                            <Button x:Name="BtnCancelarPdf"
+                                                    Grid.Column="2"
+                                                    Text="Cancelar"
+                                                    Clicked="OnCancelarPdfClicked"
+                                                    BackgroundColor="#FEE2E2"
+                                                    TextColor="#991B1B"
+                                                    BorderColor="Transparent"
+                                                    BorderWidth="0"
+                                                    FontSize="11.5"
+                                                    FontAttributes="Bold"
+                                                    HeightRequest="32"
+                                                    CornerRadius="8"
+                                                    Padding="10,0" />
+                                        </Grid>
+                                    </Border>
+
+                                    <VerticalStackLayout x:Name="PanelAccionesPdfGenerado"
+                                                         IsVisible="False"
+                                                         Spacing="10">
+                                        <Border BackgroundColor="#F4F8FB"
+                                                Stroke="#D7E7EE"
+                                                StrokeThickness="1"
+                                                StrokeShape="RoundRectangle 10"
+                                                Padding="12,9">
+                                            <VerticalStackLayout Spacing="3">
+                                                <Label x:Name="LblNombreArchivoPdf"
+                                                       Text=""
+                                                       FontSize="12"
+                                                       FontAttributes="Bold"
+                                                       TextColor="#124B63"
+                                                       LineBreakMode="WordWrap" />
+                                                <Label x:Name="LblResumenPdfGenerado"
+                                                       Text=""
+                                                       FontSize="11.5"
+                                                       TextColor="#4B6573"
+                                                       LineBreakMode="WordWrap" />
+                                            </VerticalStackLayout>
+                                        </Border>
+
+                                        <Border x:Name="BannerPdfIncompleto"
+                                                IsVisible="False"
+                                                BackgroundColor="#FEF3C7"
+                                                Stroke="#F59E0B"
+                                                StrokeThickness="1"
+                                                StrokeShape="RoundRectangle 10"
+                                                Padding="10,8">
+                                            <Label Text="Advertencia: el PDF contiene documentación incompleta porque uno o más comprobantes no están disponibles o están dañados."
+                                                   FontSize="11.5"
+                                                   TextColor="#92400E"
+                                                   LineBreakMode="WordWrap" />
+                                        </Border>
+
+                                        <Button x:Name="BtnAbrirPdf"
+                                                Text="Abrir PDF"
+                                                Clicked="OnAbrirPdfClicked"
+                                                BackgroundColor="#124B63"
+                                                TextColor="#FFFFFF"
+                                                BorderColor="Transparent"
+                                                BorderWidth="0"
+                                                FontAttributes="Bold"
+                                                FontSize="13.5"
+                                                HeightRequest="44"
+                                                CornerRadius="12" />
+
+                                        <Grid ColumnDefinitions="*, *" ColumnSpacing="10">
+                                            <Button x:Name="BtnGuardarPdf"
+                                                    Grid.Column="0"
+                                                    Text="Guardar PDF"
+                                                    Clicked="OnGuardarPdfClicked"
+                                                    BackgroundColor="#1686A3"
+                                                    TextColor="#FFFFFF"
+                                                    BorderColor="Transparent"
+                                                    BorderWidth="0"
+                                                    FontAttributes="Bold"
+                                                    FontSize="13"
+                                                    HeightRequest="42"
+                                                    CornerRadius="10"
+                                                    Padding="8,0" />
+
+                                            <Button x:Name="BtnCompartirPdf"
+                                                    Grid.Column="1"
+                                                    Text="Compartir PDF"
+                                                    Clicked="OnCompartirPdfClicked"
+                                                    BackgroundColor="#EAF5FB"
+                                                    TextColor="#124B63"
+                                                    BorderColor="#1686A3"
+                                                    BorderWidth="1"
+                                                    FontAttributes="Bold"
+                                                    FontSize="13"
+                                                    HeightRequest="42"
+                                                    CornerRadius="10"
+                                                    Padding="8,0" />
+                                        </Grid>
+
+                                        <Button x:Name="BtnVolverAGenerarPdf"
+                                                Text="Volver a generar PDF"
+                                                Clicked="OnGenerarPdfClicked"
+                                                BackgroundColor="#F4F8FB"
+                                                TextColor="#124B63"
+                                                BorderColor="#D7E7EE"
+                                                BorderWidth="1"
+                                                FontAttributes="Bold"
+                                                FontSize="12.5"
+                                                HeightRequest="38"
+                                                CornerRadius="10" />
+                                    </VerticalStackLayout>
+                                </VerticalStackLayout>
+                            </VerticalStackLayout>
+                        </Border>
+
                     </VerticalStackLayout>
                 </VerticalStackLayout>
             </ScrollView>

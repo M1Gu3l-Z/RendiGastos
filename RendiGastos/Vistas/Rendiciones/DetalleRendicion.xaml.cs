@@ -17,14 +17,25 @@ public partial class DetalleRendicion : ContentPage
 
     private readonly IRendicionServicio _rendicionServicio;
     private AutenticacionServicio? _authSuscrito;
+    private CancellationTokenSource? _ctsPdf;
     private RendicionDetalleInfo? _detalleActual;
+    private ResultadoGeneracionPdf? _ultimoPdfGenerado;
+    private string? _ultimoPdfRendicionId;
+    private long _ultimoPdfGeneracion;
+    private string? _ultimoPdfUid;
     private long _generacionSesionActual;
     private string? _uidSesionActual;
     private long _detalleGeneracion;
     private string? _detalleUid;
     private long _solicitudCargaId;
+    private long _operacionPdfId;
     private bool _ocupado;
     private bool _navegando;
+    private bool _generandoPdf;
+    private bool _accionPdfEnCurso;
+    private bool _seccionPdfExpandida;
+    private bool _incluirDetalleProductos;
+    private bool _suprimirEventoSwitchProductos;
 
     public string? RendicionId { get; set; }
 
@@ -45,6 +56,135 @@ public partial class DetalleRendicion : ContentPage
     private void OnDetalleRendicionUnloaded(object? sender, EventArgs e)
     {
         DesuscribirCambiosSesion();
+        CancelarOperacionPdf();
+    }
+
+    protected override void OnDisappearing()
+    {
+        base.OnDisappearing();
+        CancelarOperacionPdf();
+    }
+
+    private void CancelarOperacionPdf()
+    {
+        Interlocked.Increment(ref _operacionPdfId);
+        var anterior = Interlocked.Exchange(ref _ctsPdf, null);
+        if (anterior is not null)
+        {
+            try { anterior.Cancel(); } catch { }
+            try { anterior.Dispose(); } catch { }
+        }
+    }
+
+    private void LimpiarEstadoPdf(bool contraerSeccion = true)
+    {
+        CancelarOperacionPdf();
+        _generandoPdf = false;
+        _accionPdfEnCurso = false;
+        _ultimoPdfGenerado = null;
+        _ultimoPdfRendicionId = null;
+        _ultimoPdfGeneracion = 0;
+        _ultimoPdfUid = null;
+
+        if (contraerSeccion)
+        {
+            _seccionPdfExpandida = false;
+            PanelContenidoPdf.IsVisible = false;
+            BtnAlternarSeccionPdf.Text = "Expandir ▾";
+
+            _suprimirEventoSwitchProductos = true;
+            try
+            {
+                _incluirDetalleProductos = false;
+                SwitchIncluirProductos.IsToggled = false;
+            }
+            finally
+            {
+                _suprimirEventoSwitchProductos = false;
+            }
+        }
+
+        SwitchIncluirProductos.IsEnabled = true;
+        BannerCambioConfigPdf.IsVisible = false;
+        BtnGenerarPdf.IsVisible = true;
+        BtnGenerarPdf.IsEnabled = true;
+        BtnGenerarPdf.Opacity = 1.0;
+        BtnVolverAGenerarPdf.IsEnabled = true;
+        BtnVolverAGenerarPdf.Opacity = 1.0;
+        PanelProcesandoPdf.IsVisible = false;
+        PanelAccionesPdfGenerado.IsVisible = false;
+        BannerPdfIncompleto.IsVisible = false;
+        LblNombreArchivoPdf.Text = string.Empty;
+        LblResumenPdfGenerado.Text = string.Empty;
+        ActualizarEncabezadoSeccionPdf();
+    }
+
+    private void ActualizarEncabezadoSeccionPdf()
+    {
+        BtnAlternarSeccionPdf.Text = _seccionPdfExpandida ? "Contraer ▴" : "Expandir ▾";
+
+        if (_generandoPdf)
+        {
+            LblSubtituloSeccionPdf.Text = "Generando informe PDF preliminar...";
+            return;
+        }
+
+        if (TryObtenerPdfActualVigente(out var pdfVigente))
+        {
+            string tamTexto = FormatearTamanoArchivo(pdfVigente.TamanoBytes);
+            string pagTexto = pdfVigente.CantidadPaginas > 0 ? $" · {pdfVigente.CantidadPaginas} pág." : string.Empty;
+            string modoTexto = pdfVigente.IncluyeDetalleProductos ? "Con productos" : "Sin productos";
+            LblSubtituloSeccionPdf.Text = $"PDF listo ({modoTexto}){pagTexto} · {tamTexto}";
+            return;
+        }
+
+        LblSubtituloSeccionPdf.Text = "Informe administrativo de INTAI S.A.C. Disponible sin conexión.";
+    }
+
+    private static string FormatearTamanoArchivo(long tamanoBytes)
+    {
+        double tamKb = tamanoBytes / 1024.0;
+        return tamKb >= 1024.0 ? $"{tamKb / 1024.0:N2} MB" : $"{Math.Max(1, Math.Round(tamKb)):N0} KB";
+    }
+
+    private void OnAlternarSeccionPdfClicked(object? sender, EventArgs e)
+    {
+        _seccionPdfExpandida = !_seccionPdfExpandida;
+        PanelContenidoPdf.IsVisible = _seccionPdfExpandida;
+        ActualizarEncabezadoSeccionPdf();
+    }
+
+    private void OnIncluirProductosToggled(object? sender, ToggledEventArgs e)
+    {
+        if (_suprimirEventoSwitchProductos)
+            return;
+
+        _incluirDetalleProductos = e.Value;
+
+        if (_ultimoPdfGenerado is not null &&
+            !RendicionPdfServicio.EsPdfVigenteParaConfiguracion(
+                _ultimoPdfGenerado,
+                _detalleActual?.Rendicion.Id,
+                _ultimoPdfRendicionId,
+                _incluirDetalleProductos))
+        {
+            // Invalidar de forma segura las acciones del documento anterior para evitar confusión
+            // con la nueva configuración (sin eliminar archivos guardados previamente por el trabajador).
+            _ultimoPdfGenerado = null;
+            _ultimoPdfRendicionId = null;
+            _ultimoPdfGeneracion = 0;
+            _ultimoPdfUid = null;
+
+            PanelAccionesPdfGenerado.IsVisible = false;
+            BannerPdfIncompleto.IsVisible = false;
+            LblNombreArchivoPdf.Text = string.Empty;
+            LblResumenPdfGenerado.Text = string.Empty;
+            BannerCambioConfigPdf.IsVisible = true;
+            BtnGenerarPdf.IsVisible = !_generandoPdf;
+            BtnGenerarPdf.IsEnabled = !_generandoPdf;
+            BtnGenerarPdf.Opacity = _generandoPdf ? 0.55 : 1.0;
+            ActualizarEncabezadoSeccionPdf();
+        }
     }
 
     private IAutenticacionServicio? ObtenerServicioAutenticacion()
@@ -124,6 +264,7 @@ public partial class DetalleRendicion : ContentPage
 
     private void LimpiarDetalleActual(bool mostrarNoEncontrado, string? titulo = null, string? mensaje = null)
     {
+        LimpiarEstadoPdf();
         _detalleActual = null;
         _detalleGeneracion = 0;
         _detalleUid = null;
@@ -333,7 +474,7 @@ public partial class DetalleRendicion : ContentPage
         }
         else if (esAprobada)
         {
-            LblDetalleEstadoRevision.Text = "Rendición aprobada. Registro histórico en modo de solo lectura.";
+            LblDetalleEstadoRevision.Text = "Estado local registrado: Aprobada (solo lectura). El documento definitivo requiere validación administrativa verificable.";
         }
         else if (esRechazada)
         {
@@ -346,6 +487,13 @@ public partial class DetalleRendicion : ContentPage
 
         BannerRechazadaHistorial.IsVisible = esRechazada;
         CardAccionesBorrador.IsVisible = esBorrador;
+
+        if (!string.Equals(_ultimoPdfRendicionId, rendicion.Id, StringComparison.Ordinal) ||
+            _ultimoPdfGeneracion != _detalleGeneracion ||
+            !string.Equals(_ultimoPdfUid, _detalleUid, StringComparison.Ordinal))
+        {
+            LimpiarEstadoPdf();
+        }
 
         RenderizarGastosAsociados(detalle.Gastos);
 
@@ -575,6 +723,287 @@ public partial class DetalleRendicion : ContentPage
         return Handler?.MauiContext?.Services.GetService<AlmacenamientoComprobantesServicio>()
                ?? IPlatformApplication.Current?.Services?.GetService<AlmacenamientoComprobantesServicio>()
                ?? new AlmacenamientoComprobantesServicio();
+    }
+
+    private IRendicionPdfServicio? ObtenerServicioPdf()
+    {
+        return Handler?.MauiContext?.Services.GetService<IRendicionPdfServicio>()
+               ?? IPlatformApplication.Current?.Services?.GetService<IRendicionPdfServicio>();
+    }
+
+    private async void OnGenerarPdfClicked(object? sender, EventArgs e)
+    {
+        if (_generandoPdf || _accionPdfEnCurso || _ocupado || _navegando)
+            return;
+
+        var detalle = _detalleActual;
+        var generacion = _detalleGeneracion;
+        var uid = _detalleUid;
+        if (detalle is null ||
+            string.IsNullOrWhiteSpace(detalle.Rendicion.Id) ||
+            !EsSesionVigente(generacion, uid) ||
+            !string.Equals(detalle.Rendicion.UsuarioId, uid, StringComparison.Ordinal))
+        {
+            return;
+        }
+
+        var servicioPdf = ObtenerServicioPdf();
+        if (servicioPdf is null)
+        {
+            await DisplayAlertAsync("Informe PDF", "El servicio de generación de PDF no está disponible.", "Aceptar");
+            return;
+        }
+
+        CancelarOperacionPdf();
+        long opId = Volatile.Read(ref _operacionPdfId);
+        var cts = new CancellationTokenSource();
+        var prev = Interlocked.Exchange(ref _ctsPdf, cts);
+        if (prev is not null)
+        {
+            try { prev.Cancel(); } catch { }
+            try { prev.Dispose(); } catch { }
+        }
+
+        _generandoPdf = true;
+        if (!_seccionPdfExpandida)
+        {
+            _seccionPdfExpandida = true;
+            PanelContenidoPdf.IsVisible = true;
+        }
+        bool incluirProductosSnapshot = _incluirDetalleProductos;
+        SwitchIncluirProductos.IsEnabled = false;
+        BannerCambioConfigPdf.IsVisible = false;
+        BtnGenerarPdf.IsEnabled = false;
+        BtnGenerarPdf.Opacity = 0.55;
+        BtnGenerarPdf.IsVisible = false;
+        BtnVolverAGenerarPdf.IsEnabled = false;
+        BtnVolverAGenerarPdf.Opacity = 0.55;
+        PanelProcesandoPdf.IsVisible = true;
+        PanelAccionesPdfGenerado.IsVisible = false;
+        BannerPdfIncompleto.IsVisible = false;
+        ActualizarEncabezadoSeccionPdf();
+
+        try
+        {
+            var opciones = new OpcionesGeneracionPdf(IncluirDetalleProductos: incluirProductosSnapshot);
+            var resultado = await servicioPdf.GenerarPdfRendicionAsync(
+                detalle.Rendicion.Id,
+                generacion,
+                uid,
+                cts.Token,
+                opciones);
+
+            if (opId != Volatile.Read(ref _operacionPdfId) ||
+                !EsSesionVigente(generacion, uid) ||
+                !ReferenceEquals(_detalleActual, detalle))
+            {
+                return;
+            }
+
+            if (resultado.Cancelado)
+            {
+                return;
+            }
+
+            if (!resultado.Exito || string.IsNullOrWhiteSpace(resultado.RutaArchivoPdf))
+            {
+                await DisplayAlertAsync(
+                    "No se pudo generar el PDF",
+                    resultado.MensajeError ?? "No se pudo generar el informe PDF de la rendición.",
+                    "Aceptar");
+                return;
+            }
+
+            _ultimoPdfGenerado = resultado;
+            _ultimoPdfRendicionId = detalle.Rendicion.Id;
+            _ultimoPdfGeneracion = generacion;
+            _ultimoPdfUid = uid;
+
+            string tamTexto = FormatearTamanoArchivo(resultado.TamanoBytes);
+            string nombreArchivo = string.IsNullOrWhiteSpace(resultado.NombreArchivoSugerido)
+                ? "Informe_preliminar.pdf"
+                : resultado.NombreArchivoSugerido;
+            string pagTexto = resultado.CantidadPaginas > 0
+                ? $"{resultado.CantidadPaginas} pág. · "
+                : string.Empty;
+            string modoProductos = resultado.IncluyeDetalleProductos ? "Con detalle de productos" : "Sin detalle de productos";
+
+            LblNombreArchivoPdf.Text = nombreArchivo;
+            LblResumenPdfGenerado.Text =
+                $"{pagTexto}{tamTexto} · {modoProductos}";
+            BannerCambioConfigPdf.IsVisible = false;
+            BannerPdfIncompleto.IsVisible = resultado.TieneDocumentacionIncompleta;
+            PanelAccionesPdfGenerado.IsVisible = true;
+            ActualizarEncabezadoSeccionPdf();
+
+            if (resultado.TieneDocumentacionIncompleta)
+            {
+                await DisplayAlertAsync(
+                    "PDF generado con documentación incompleta",
+                    $"El informe PDF se generó correctamente, pero {resultado.AnexosIncompletos} comprobante(s) no tienen imagen disponible o presentan archivos dañados.",
+                    "Aceptar");
+            }
+        }
+        catch (Exception ex)
+        {
+            System.Diagnostics.Debug.WriteLine($"[DETALLERENDICION-PDF] Error controlado ({ex.GetType().Name}).");
+            if (opId == Volatile.Read(ref _operacionPdfId) && EsSesionVigente(generacion, uid))
+            {
+                await DisplayAlertAsync("Informe PDF", "No se pudo generar el informe PDF. Intenta nuevamente.", "Aceptar");
+            }
+        }
+        finally
+        {
+            var actual = Interlocked.CompareExchange(ref _ctsPdf, null, cts);
+            if (ReferenceEquals(actual, cts))
+            {
+                try { cts.Dispose(); } catch { }
+            }
+
+            if (opId == Volatile.Read(ref _operacionPdfId))
+            {
+                _generandoPdf = false;
+                SwitchIncluirProductos.IsEnabled = true;
+                PanelProcesandoPdf.IsVisible = false;
+                BtnGenerarPdf.IsEnabled = true;
+                BtnGenerarPdf.Opacity = 1.0;
+                BtnVolverAGenerarPdf.IsEnabled = true;
+                BtnVolverAGenerarPdf.Opacity = 1.0;
+
+                bool tienePdfPrevioVigente = TryObtenerPdfActualVigente(out var pdfVigente);
+                BtnGenerarPdf.IsVisible = !tienePdfPrevioVigente;
+                PanelAccionesPdfGenerado.IsVisible = tienePdfPrevioVigente;
+                BannerPdfIncompleto.IsVisible = tienePdfPrevioVigente && pdfVigente.TieneDocumentacionIncompleta;
+                ActualizarEncabezadoSeccionPdf();
+            }
+        }
+    }
+
+    private void OnCancelarPdfClicked(object? sender, EventArgs e)
+    {
+        CancelarOperacionPdf();
+        _generandoPdf = false;
+        SwitchIncluirProductos.IsEnabled = true;
+        PanelProcesandoPdf.IsVisible = false;
+        BtnGenerarPdf.IsEnabled = true;
+        BtnGenerarPdf.Opacity = 1.0;
+        BtnVolverAGenerarPdf.IsEnabled = true;
+        BtnVolverAGenerarPdf.Opacity = 1.0;
+
+        bool tienePdfPrevioVigente = TryObtenerPdfActualVigente(out var pdfVigente);
+        BtnGenerarPdf.IsVisible = !tienePdfPrevioVigente;
+        PanelAccionesPdfGenerado.IsVisible = tienePdfPrevioVigente;
+        BannerPdfIncompleto.IsVisible = tienePdfPrevioVigente && pdfVigente.TieneDocumentacionIncompleta;
+        ActualizarEncabezadoSeccionPdf();
+    }
+
+    private bool TryObtenerPdfActualVigente(out ResultadoGeneracionPdf pdf)
+    {
+        pdf = null!;
+        if (_ultimoPdfGenerado is null)
+            return false;
+
+        if (_detalleActual is null || !EsSesionVigente(_ultimoPdfGeneracion, _ultimoPdfUid))
+        {
+            LimpiarEstadoPdf();
+            return false;
+        }
+
+        if (!RendicionPdfServicio.EsPdfVigenteParaConfiguracion(
+                _ultimoPdfGenerado,
+                _detalleActual.Rendicion.Id,
+                _ultimoPdfRendicionId,
+                _incluirDetalleProductos))
+        {
+            return false;
+        }
+
+        pdf = _ultimoPdfGenerado;
+        return true;
+    }
+
+    private async void OnAbrirPdfClicked(object? sender, EventArgs e)
+    {
+        if (_generandoPdf || _accionPdfEnCurso || _ocupado || _navegando)
+            return;
+        if (!TryObtenerPdfActualVigente(out var pdf))
+            return;
+
+        var servicioPdf = ObtenerServicioPdf();
+        if (servicioPdf is null)
+            return;
+
+        _accionPdfEnCurso = true;
+        try
+        {
+            var res = await servicioPdf.AbrirPdfAsync(pdf.RutaArchivoPdf!, pdf.NombreArchivoSugerido);
+            if (!res.Exito && !res.Cancelado && EsSesionVigente(_detalleGeneracion, _detalleUid))
+            {
+                await DisplayAlertAsync("Abrir PDF", res.Mensaje ?? "No se pudo abrir el PDF.", "Aceptar");
+            }
+        }
+        finally
+        {
+            _accionPdfEnCurso = false;
+        }
+    }
+
+    private async void OnGuardarPdfClicked(object? sender, EventArgs e)
+    {
+        if (_generandoPdf || _accionPdfEnCurso || _ocupado || _navegando)
+            return;
+        if (!TryObtenerPdfActualVigente(out var pdf))
+            return;
+
+        var servicioPdf = ObtenerServicioPdf();
+        if (servicioPdf is null)
+            return;
+
+        _accionPdfEnCurso = true;
+        try
+        {
+            var res = await servicioPdf.GuardarPdfAsync(
+                pdf.RutaArchivoPdf!,
+                pdf.NombreArchivoSugerido ?? "Rendicion.pdf");
+
+            if (res.Cancelado || !EsSesionVigente(_detalleGeneracion, _detalleUid))
+                return;
+
+            await DisplayAlertAsync(
+                res.Exito ? "PDF guardado" : "Guardar PDF",
+                res.Mensaje ?? (res.Exito ? "PDF guardado correctamente." : "No se pudo guardar el PDF."),
+                "Aceptar");
+        }
+        finally
+        {
+            _accionPdfEnCurso = false;
+        }
+    }
+
+    private async void OnCompartirPdfClicked(object? sender, EventArgs e)
+    {
+        if (_generandoPdf || _accionPdfEnCurso || _ocupado || _navegando)
+            return;
+        if (!TryObtenerPdfActualVigente(out var pdf))
+            return;
+
+        var servicioPdf = ObtenerServicioPdf();
+        if (servicioPdf is null)
+            return;
+
+        _accionPdfEnCurso = true;
+        try
+        {
+            var res = await servicioPdf.CompartirPdfAsync(pdf.RutaArchivoPdf!, pdf.NombreArchivoSugerido);
+            if (!res.Exito && !res.Cancelado && EsSesionVigente(_detalleGeneracion, _detalleUid))
+            {
+                await DisplayAlertAsync("Compartir PDF", res.Mensaje ?? "No se pudo compartir el PDF.", "Aceptar");
+            }
+        }
+        finally
+        {
+            _accionPdfEnCurso = false;
+        }
     }
 
     private async Task AbrirVisorComprobanteAsync(string gastoId, string? comprobanteId)
